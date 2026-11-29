@@ -72,6 +72,7 @@ def test_overlay_reports_every_diagnostic(monkeypatch):
         fps=58.4,
         engine="dll",
         paused=True,
+        warning="Target window is elevated: run as Administrator",
     )
     for ms in range(1, 121):
         state.latency.add(float(ms))
@@ -84,6 +85,7 @@ def test_overlay_reports_every_diagnostic(monkeypatch):
     assert "p50=" in joined and "p95=" in joined and "120" in joined
     assert "dll" in joined
     assert "paused" in joined.lower()
+    assert "run as Administrator" in joined
 
 
 def test_overlay_survives_missing_optional_values(monkeypatch):

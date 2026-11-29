@@ -203,3 +203,48 @@ def test_overlay_toggle_latency_and_engine_are_wired(monkeypatch):
     assert state.engine == "python"
     assert state.fps > 0 and state.stable_gesture == "MOVE"
     assert state.paused is False
+
+
+def test_elevation_warning_is_polled_and_shown(monkeypatch):
+    monkeypatch.setattr(main, "draw_overlay", lambda frame, state: frame)
+    mouse, ctl = build()
+    state = main.DiagnosticsState()
+    checks = []
+
+    def check():
+        checks.append(1)
+        return True
+
+    main.run_loop(
+        FakeCamera([True] * 6),
+        ScriptedTracker([[make_hand((0.5, 0.5))]] * 6),
+        ScriptedRecognizer([GestureResult("MOVE")] * 6),
+        ctl, NoKeys(), show=lambda f: False, clock=Clock(), sleep=lambda s: None,
+        max_frames=6, diagnostics=state, elevation_check=check,
+    )
+
+    assert state.warning == main.ELEVATED_TARGET_WARNING
+    assert len(checks) == 1         # polled once, not once per frame
+
+
+def test_elevation_warning_clears_when_the_target_is_no_longer_elevated(monkeypatch):
+    monkeypatch.setattr(main, "draw_overlay", lambda frame, state: frame)
+    mouse, ctl = build()
+    state = main.DiagnosticsState()
+    answers = iter([True, False, False, False])
+    calls = []
+
+    def check():
+        calls.append(1)
+        return next(answers, False)
+
+    main.run_loop(
+        FakeCamera([True] * 20),
+        ScriptedTracker([[make_hand((0.5, 0.5))]] * 20),
+        ScriptedRecognizer([GestureResult("MOVE")] * 20),
+        ctl, NoKeys(), show=lambda f: False, clock=Clock(), sleep=lambda s: None,
+        max_frames=20, diagnostics=state, elevation_check=check,
+    )
+
+    assert len(calls) >= 2
+    assert state.warning is None

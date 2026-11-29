@@ -26,9 +26,10 @@ from diagnostics import DiagnosticsState, draw_overlay
 from gesture_recognizer import GestureRecognizer
 from hand_tracker import HandTracker, select_hand
 from pointer_controller import PointerConfig, PointerController
-from win_input import Hotkeys, WindowsMouse
+from win_input import Hotkeys, WindowsMouse, foreground_is_elevated
 
 WINDOW_TITLE = "Universal Gesture Pointer"
+ELEVATED_TARGET_WARNING = "Target window is elevated: run as Administrator"
 
 # One Euro filter tuning (see cursor_filter.py). Measured on the project's C
 # engine at 30 fps: beta 8 -> 44 ms lag when pointing slowly; beta 15 -> 28 ms
@@ -96,7 +97,7 @@ def open_camera(index=None):
 
 def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
              clock=time.perf_counter, sleep=time.sleep, max_frames=None,
-             diagnostics=None) -> None:
+             diagnostics=None, elevation_check=None) -> None:
     """The real-time loop. All collaborators are injected so it can be tested."""
     frame_size = (0, 0)
     fps = 0.0
@@ -104,6 +105,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
     iterations = 0
     diag = diagnostics if diagnostics is not None else DiagnosticsState()
     diag.engine = getattr(getattr(controller, "engine", None), "name", "python")
+    elevation_checked_at = None
 
     while max_frames is None or iterations < max_frames:
         iterations += 1
@@ -161,6 +163,14 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         diag.paused = controller.paused
         diag.latency.add((clock() - captured_at) * 1000.0)
 
+        # UIPI check: probing the foreground process token is cheap but not
+        # free, and the target changes slowly, so poll it twice a second.
+        if elevation_check is not None and (
+            elevation_checked_at is None or now - elevation_checked_at >= 0.5
+        ):
+            diag.warning = ELEVATED_TARGET_WARNING if elevation_check() else None
+            elevation_checked_at = now
+
         color = (0, 0, 255) if status.label in ("NO HAND", "PAUSED") else (0, 255, 0)
         draw_text(frame, f"Gesture: {status.label}", (20, 100), 0.8, color)
 
@@ -210,7 +220,10 @@ def main(argv=None) -> int:
             "Running. Q = quit, Ctrl+Alt+Q = quit anywhere, "
             "Ctrl+Alt+P = pause/resume, D = diagnostics overlay."
         )
-        run_loop(camera, tracker, recognizer, controller, Hotkeys(), cv2_show)
+        run_loop(
+            camera, tracker, recognizer, controller, Hotkeys(), cv2_show,
+            elevation_check=foreground_is_elevated,
+        )
 
     except KeyboardInterrupt:
         pass

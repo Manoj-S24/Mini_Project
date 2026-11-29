@@ -1,5 +1,6 @@
 """Tests for the Windows adapter that run on any OS (no real input is sent)."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 import win_input  # noqa: E402
-from win_input import PAUSE_CHORD, STOP_CHORD, Hotkeys  # noqa: E402
+from win_input import PAUSE_CHORD, STOP_CHORD, Hotkeys, foreground_is_elevated  # noqa: E402
 
 
 class Keys:
@@ -53,3 +54,62 @@ def test_not_windows_is_reported_clearly():
         win_input.WindowsMouse()
     assert win_input.enable_dpi_awareness() is False
     assert Hotkeys().poll() == []                         # default key reader is inert
+
+
+class FakeWinApi:
+    """Stands in for the user32/kernel32/advapi32 calls (no real OS calls)."""
+
+    def __init__(self, hwnd=123, pid=456, target_elevated=True,
+                 own_elevated=False, fail=None):
+        self.hwnd = hwnd
+        self.pid = pid
+        self.target_elevated = target_elevated
+        self.own_elevated = own_elevated
+        self.fail = fail
+
+    def foreground_window(self):
+        if self.fail == "foreground":
+            raise OSError("GetForegroundWindow failed")
+        return self.hwnd
+
+    def window_pid(self, hwnd):
+        if self.fail == "pid":
+            raise OSError("GetWindowThreadProcessId failed")
+        return self.pid
+
+    def process_is_elevated(self, pid):
+        if self.fail == "token":
+            raise OSError("OpenProcessToken failed")
+        return self.own_elevated if pid == os.getpid() else self.target_elevated
+
+
+def test_elevated_foreground_window_is_reported():
+    assert foreground_is_elevated(api=FakeWinApi(target_elevated=True, own_elevated=False))
+
+
+def test_normal_foreground_window_is_not_reported():
+    assert not foreground_is_elevated(api=FakeWinApi(target_elevated=False))
+
+
+def test_no_foreground_window_is_not_reported():
+    assert not foreground_is_elevated(api=FakeWinApi(hwnd=0))
+    assert not foreground_is_elevated(api=FakeWinApi(pid=0))
+
+
+def test_running_elevated_ourselves_needs_no_warning():
+    # UIPI only blocks a lower-integrity sender: if we are elevated too, a click
+    # into an elevated window works.
+    assert not foreground_is_elevated(api=FakeWinApi(target_elevated=True, own_elevated=True))
+
+
+@pytest.mark.parametrize("fail", ["foreground", "pid", "token"])
+def test_elevation_check_never_crashes(fail):
+    assert foreground_is_elevated(api=FakeWinApi(fail=fail)) is False
+
+
+def test_elevation_check_returns_false_without_windows_apis():
+    class Broken:
+        def foreground_window(self):
+            raise RuntimeError("no user32")
+
+    assert foreground_is_elevated(api=Broken()) is False

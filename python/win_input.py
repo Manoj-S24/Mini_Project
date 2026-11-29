@@ -23,6 +23,10 @@ IS_WINDOWS = os.name == "nt"
 WHEEL_DELTA = 120
 MOUSEEVENTF_HWHEEL = 0x1000
 
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x0008
+TOKEN_ELEVATION = 20
+
 VK_CONTROL = 0x11
 VK_MENU = 0x12  # Alt
 VK_P = 0x50
@@ -84,6 +88,108 @@ class Hotkeys:
                 events.append(name)
             self._held[name] = down
         return events
+
+
+class _TokenElevation(ctypes.Structure):
+    _fields_ = [("TokenIsElevated", ctypes.c_uint32)]
+
+
+class _WindowsApi:
+    """argtypes-checked wrappers for the elevation queries (Windows only)."""
+
+    def __init__(self):
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+        self._user32.GetForegroundWindow.restype = ctypes.c_void_p
+        self._user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)
+        ]
+        self._kernel32.OpenProcess.argtypes = [
+            ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32
+        ]
+        self._kernel32.OpenProcess.restype = ctypes.c_void_p
+        self._kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        self._advapi32.OpenProcessToken.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)
+        ]
+        self._advapi32.GetTokenInformation.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+        ]
+
+    def foreground_window(self) -> int:
+        return int(self._user32.GetForegroundWindow() or 0)
+
+    def window_pid(self, hwnd) -> int:
+        pid = ctypes.c_uint32(0)
+        self._user32.GetWindowThreadProcessId(
+            ctypes.c_void_p(hwnd), ctypes.byref(pid)
+        )
+        return int(pid.value)
+
+    def process_is_elevated(self, pid: int) -> bool:
+        process = self._kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid)
+        )
+        if not process:
+            raise OSError("OpenProcess failed")
+        try:
+            token = ctypes.c_void_p()
+            if not self._advapi32.OpenProcessToken(
+                process, TOKEN_QUERY, ctypes.byref(token)
+            ):
+                raise OSError("OpenProcessToken failed")
+            try:
+                info = _TokenElevation()
+                returned = ctypes.c_uint32(0)
+                if not self._advapi32.GetTokenInformation(
+                    token, TOKEN_ELEVATION, ctypes.byref(info),
+                    ctypes.sizeof(info), ctypes.byref(returned),
+                ):
+                    raise OSError("GetTokenInformation failed")
+                return bool(info.TokenIsElevated)
+            finally:
+                self._kernel32.CloseHandle(token)
+        finally:
+            self._kernel32.CloseHandle(process)
+
+
+def foreground_is_elevated(api=None) -> bool:
+    """True when the foreground window runs elevated and we do not.
+
+    Windows silently drops SendInput aimed at a higher-integrity window
+    (UIPI), so the click appears to do nothing. This check is best effort and
+    must never raise: an unknown answer is reported as "not elevated" so a
+    failing process query can never take down the pointer loop.
+
+    `api` is injectable for tests; it needs foreground_window(), window_pid()
+    and process_is_elevated(pid).
+    """
+    if api is None:
+        if not IS_WINDOWS:
+            return False
+        try:
+            api = _WindowsApi()
+        except Exception:
+            return False
+
+    try:
+        hwnd = api.foreground_window()
+        if not hwnd:
+            return False
+        pid = api.window_pid(hwnd)
+        if not pid:
+            return False
+        if not api.process_is_elevated(pid):
+            return False
+        try:
+            return not api.process_is_elevated(os.getpid())
+        except Exception:
+            return True
+    except Exception:
+        return False
 
 
 class WindowsMouse:
