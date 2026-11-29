@@ -26,7 +26,7 @@ from diagnostics import DiagnosticsState, draw_overlay
 from gesture_recognizer import GestureRecognizer
 from hand_tracker import HandTracker, select_hand
 from pointer_controller import PointerConfig, PointerController
-from win_input import Hotkeys, WindowsMouse, foreground_is_elevated
+from win_input import Hotkeys, create_mouse, foreground_is_elevated
 
 WINDOW_TITLE = "Universal Gesture Pointer"
 ELEVATED_TARGET_WARNING = "Target window is elevated: run as Administrator"
@@ -193,10 +193,14 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Camera-only gesture pointer for Windows")
     parser.add_argument("--camera", type=int, default=None, help="camera index (default: first working camera)")
+    parser.add_argument(
+        "--backend", choices=("pyautogui", "sendinput"), default="pyautogui",
+        help="mouse backend (default: pyautogui; sendinput covers all monitors)",
+    )
     args = parser.parse_args(argv)
 
     try:
-        mouse = WindowsMouse()
+        mouse = create_mouse(args.backend)
     except RuntimeError as error:
         print(error)
         return 2

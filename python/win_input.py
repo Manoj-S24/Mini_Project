@@ -21,7 +21,22 @@ import os
 IS_WINDOWS = os.name == "nt"
 
 WHEEL_DELTA = 120
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x1000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+INPUT_MOUSE = 0
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
@@ -190,6 +205,134 @@ def foreground_is_elevated(api=None) -> bool:
             return True
     except Exception:
         return False
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class INPUT(ctypes.Structure):
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT)]
+
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_ulong), ("u", _INPUTUNION)]
+
+
+class SendInputMouse:
+    """Mouse output through user32!SendInput, in virtual-desktop coordinates.
+
+    pyautogui maps the primary monitor only. MOUSEEVENTF_ABSOLUTE with
+    MOUSEEVENTF_VIRTUALDESK maps 0..65535 across the whole virtual desktop, so
+    one gesture covers every monitor, including ones left of or above the
+    primary. Coordinates handed in are relative to the virtual desktop's
+    top-left corner, matching size() and position().
+    """
+
+    def __init__(self, user32=None, metrics=None):
+        if user32 is None:
+            if not IS_WINDOWS:
+                raise RuntimeError(
+                    "This program controls the Windows mouse and must run on Windows."
+                )
+            enable_dpi_awareness()
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SendInput.argtypes = [
+                ctypes.c_uint, ctypes.POINTER(INPUT), ctypes.c_int
+            ]
+            user32.SendInput.restype = ctypes.c_uint
+            user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            user32.GetSystemMetrics.restype = ctypes.c_int
+            user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+            user32.GetCursorPos.restype = ctypes.c_int
+        self._user32 = user32
+
+        if metrics is None:
+            metrics = tuple(
+                user32.GetSystemMetrics(i)
+                for i in (
+                    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+                    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                )
+            )
+        self._vx, self._vy, self._vw, self._vh = (int(v) for v in metrics)
+        if self._vw <= 1 or self._vh <= 1:
+            raise ValueError("invalid virtual desktop metrics")
+
+    def size(self) -> tuple[int, int]:
+        return (self._vw, self._vh)
+
+    def position(self) -> tuple[int, int]:
+        point = POINT()
+        if not self._user32.GetCursorPos(point):
+            return (0, 0)
+        return (int(point.x) - self._vx, int(point.y) - self._vy)
+
+    @staticmethod
+    def _normalise(value: int, extent: int) -> int:
+        value = max(0, min(int(value), extent - 1))
+        return int(round(value * 65535 / (extent - 1)))
+
+    def _send(self, flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> int:
+        events = (INPUT * 1)()
+        events[0].type = INPUT_MOUSE
+        events[0].mi = MOUSEINPUT(
+            int(dx), int(dy), int(data) & 0xFFFFFFFF, int(flags), 0, None
+        )
+        return int(self._user32.SendInput(1, events, ctypes.sizeof(INPUT)))
+
+    def move(self, x: int, y: int) -> None:
+        self._send(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            self._normalise(x, self._vw),
+            self._normalise(y, self._vh),
+        )
+
+    def down(self) -> None:
+        self._send(MOUSEEVENTF_LEFTDOWN)
+
+    def up(self) -> None:
+        self._send(MOUSEEVENTF_LEFTUP)
+
+    def click(self) -> None:
+        self._send(MOUSEEVENTF_LEFTDOWN)
+        self._send(MOUSEEVENTF_LEFTUP)
+
+    def right_click(self) -> None:
+        self._send(MOUSEEVENTF_RIGHTDOWN)
+        self._send(MOUSEEVENTF_RIGHTUP)
+
+    def scroll(self, units: int) -> None:
+        self._send(MOUSEEVENTF_WHEEL, data=int(units))
+
+    def hscroll(self, direction: str, ticks: int = 1, notches_per_tick: int = 2) -> None:
+        if direction == "RIGHT":
+            delta = WHEEL_DELTA * notches_per_tick * ticks
+        elif direction == "LEFT":
+            delta = -WHEEL_DELTA * notches_per_tick * ticks
+        else:
+            return
+        self._send(MOUSEEVENTF_HWHEEL, data=delta)
+
+
+def create_mouse(backend: str = "pyautogui"):
+    """Pick the mouse backend named on the command line."""
+    if backend == "pyautogui":
+        return WindowsMouse()
+    if backend == "sendinput":
+        return SendInputMouse()
+    raise ValueError(f"unknown mouse backend: {backend}")
 
 
 class WindowsMouse:

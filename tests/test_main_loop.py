@@ -248,3 +248,8 @@ def test_elevation_warning_clears_when_the_target_is_no_longer_elevated(monkeypa
 
     assert len(calls) >= 2
     assert state.warning is None
+
+
+def test_unknown_mouse_backend_is_rejected_before_any_windows_call():
+    with pytest.raises(SystemExit):
+        main.main(["--backend", "trackpad"])
