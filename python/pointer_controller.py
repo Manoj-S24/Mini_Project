@@ -41,6 +41,7 @@ class PointerConfig:
     release_threshold: float = 0.47     # end pinch (hysteresis)
     right_pinch_threshold: float = 0.28  # start thumb-middle pinch
     right_release_threshold: float = 0.40  # end it (hysteresis, one click)
+    double_click_window: float = 0.40   # s: pair two short pinches into a double click
     scroll_speed: int = 200             # wheel units per scroll tick
     scroll_ticks_per_sec: float = 6.0   # ticks/s at scroll_amount 1.0
     smoothing_alpha: float = 0.8        # max weight of the newest sample
@@ -60,6 +61,8 @@ class PointerConfig:
             raise ValueError(
                 "need 0 < right_pinch_threshold < right_release_threshold"
             )
+        if not (math.isfinite(self.double_click_window) and self.double_click_window >= 0):
+            raise ValueError("double_click_window must be finite and >= 0")
         if not (math.isfinite(self.hold_threshold) and self.hold_threshold > 0):
             raise ValueError("hold_threshold must be positive")
         if not 0.0 < self.active_region <= 1.0:
@@ -144,6 +147,8 @@ class PointerController:
         self.pinching = False
         self.right_pinching = False
         self.dragging = False
+        self._last_click_at = None
+        self._last_click_pos = None
         self.pinch_start = 0.0
         self.pinch_anchor = None      # cursor position frozen at pinch start
         self.drag_offset = None       # keeps the cursor from jumping on drag start
@@ -246,6 +251,8 @@ class PointerController:
         self.dragging = False
         self.pinching = False
         self.right_pinching = False
+        self._last_click_at = None          # scrolling ends a double-click pair
+        self._last_click_pos = None
         self.pinch_anchor = None
         self.drag_offset = None
         self.cursor_history.clear()
@@ -312,7 +319,7 @@ class PointerController:
             if self.dragging:
                 self.mouse.up()      # a held pinch was a drag
             else:
-                self.mouse.click()   # a short pinch is one click
+                self._click(now)     # a short pinch is one click (or a double)
 
             self.dragging = False
             self.pinching = False
@@ -325,6 +332,40 @@ class PointerController:
                 self.mouse.down()
                 self.dragging = True
                 self.drag_offset = None
+                # A drag is not a click: it must not pair with the next pinch.
+                self._last_click_at = None
+                self._last_click_pos = None
+
+    def _click(self, now: float) -> None:
+        """Deliver a short-pinch click, pairing two quick pinches into a double.
+
+        The first click is never delayed: a single click must stay immediate.
+        The second click inside double_click_window is moved back to the first
+        click's locked position, so Windows sees two clicks at the same point
+        and reports one double click instead of two clicks at two places.
+        """
+        cfg = self.cfg
+        if (
+            cfg.double_click_window > 0
+            and self._last_click_at is not None
+            and now - self._last_click_at <= cfg.double_click_window
+        ):
+            pos = self._last_click_pos
+            self._last_click_at = None
+            self._last_click_pos = None
+            if tuple(self.mouse.position()) != tuple(pos):
+                self.mouse.move(*pos)
+            self.mouse.click()
+            return
+
+        pos = (
+            tuple(self.pinch_anchor)
+            if self.pinch_anchor is not None
+            else tuple(self.mouse.position())
+        )
+        self.mouse.click()
+        self._last_click_at = now
+        self._last_click_pos = pos
 
     # ------------------------------------------------------------------
     # Right click: thumb-middle pinch
