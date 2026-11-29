@@ -1,7 +1,7 @@
-# Member 2 (hand tracking) dependencies.
-# Verified on Python 3.15; pin 3.10-3.12 if a wheel is missing for your version.
-mediapipe>=0.10.9,<0.11
-opencv-python>=4.8
-numpy>=1.24
-pytest>=7
-pyautogui
+# Runtime dependencies (Windows 10/11, 64-bit Python 3.10+).
+# The code uses only the MediaPipe Tasks API (HandLandmarker), which exists in
+# 0.10.x and 1.x. It does not use the removed mp.solutions API.
+mediapipe>=0.10.14
+opencv-python>=4.9
+numpy>=1.26
+pyautogui>=0.9.54

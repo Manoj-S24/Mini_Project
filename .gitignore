@@ -1,7 +1,10 @@
 __pycache__/
-*.py[cod]
+*.pyc
 .venv/
 venv/
-.pytest_cache/
-.serena/
-.vscode/
+# Build output: rebuild with gcc / cl (see README). Do not commit binaries.
+*.dll
+*.o
+*.so
+# Downloaded model
+models/*.task

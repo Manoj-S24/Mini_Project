@@ -1,88 +1,113 @@
-# Universal Camera-Only Gesture Pointing System
+# Camera-Based Universal Gesture Pointing System (Windows)
 
-Camera in, hand skeleton out, index fingertip tracked as the pointing cursor.
+Control the Windows mouse with your hand through a normal webcam.
+MediaPipe finds the hand, a C engine smooths the cursor, pyautogui or
+SendInput sends the input.
 
-```
-python/
-  camera.py          # Member 1: camera + frame management
-  hand_tracker.py    # Member 2: MediaPipe hand tracking (this branch)
-  main.py            # integration: camera feed + skeleton
-models/
-  hand_landmarker.task
-tests/
-  test_camera.py
-  test_hand_tracker.py
-```
+## Setup (Windows 10/11, 64-bit)
+1. Install 64-bit Python 3.10 or newer. Current MediaPipe 1.x publishes one
+   universal Windows wheel (`py3-none-win_amd64`), so 3.13 works. Older 0.10.x
+   wheels are tied to specific Python versions; if pip cannot find one, upgrade
+   MediaPipe or use Python 3.12.
+2. `pip install -r requirements.txt`
+3. Download the model: `curl -L -o models/hand_landmarker.task <hand_landmarker URL from the MediaPipe docs>`
 
-## Setup
+## Build the C cursor engine (optional, recommended)
+Build 64-bit to match Python:
+- MinGW-w64: `gcc -O2 -shared -o python/cursor_engine.dll python/cursor_engine.c`
+- MSVC (x64 Native Tools): `cl /LD /O2 python/cursor_engine.c /Fe:python/cursor_engine.dll`
 
-Use Python 3.10+ in a virtual environment (verified on 3.15; pin 3.10–3.12 if a
-MediaPipe wheel is missing for your version):
+`cursor_filter.load_engine()` loads the DLL only if it exports the current
+interface (`set_smoothing_params`, i.e. the One Euro build). A missing, broken
+or stale DLL is rejected with a rebuild hint and the identical Python filter
+takes over, so smoothing settings always take effect. Binaries are gitignored;
+rebuild after changing `cursor_engine.c`.
 
-```bash
-python -m venv .venv
-.venv\Scripts\activate        # Windows
-pip install -r requirements.txt
-```
+## Run
+`python python/main.py` (`--camera N` to pick another camera)
 
-The model is already in `models/`. To re-download it:
+`--backend pyautogui` (default) or `--backend sendinput`. SendInput maps 0..65535
+across the whole virtual desktop, so one gesture reaches monitors left of or
+above the primary; use it on multi-monitor setups.
 
-```bash
-curl -L -o models/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
-```
+## Gestures
+| Gesture | Action |
+|---|---|
+| Index finger up | Move cursor |
+| Quick thumb-index pinch | Left click |
+| Two quick thumb-index pinches (within 0.4 s) | Double click, both clicks at the first click's locked position |
+| Pinch and hold (0.25 s) | Drag; release to drop |
+| Thumb-middle pinch | Right click, one click when the pinch opens |
+| Index + middle up (scroll pose) | Scroll up / down / left / right (joystick style) |
 
-## Hand tracker usage (Member 2)
+Right click uses its own 0.28 start / 0.40 release ratio and is ignored while a
+left click, drag, scroll mode or fist is active. A short pinch is one left
+click; two short pinches inside `PointerConfig.double_click_window` become one
+double click (set it to 0 to disable pairing).
 
-```python
-from hand_tracker import HandTracker, TipSmoother, map_to_screen
+## Tuning the left click (when a pinch is missed)
 
-with HandTracker() as tracker:                      # mirrored=True for flipped frames
-    hands = tracker.process(frame_bgr)              # [] when tracking is lost
-    tracker.draw(frame_bgr, hands)                  # skeleton + red index fingertip
-    if hands:
-        tip_x, tip_y = hands[0].index_tip_normalized()
-        screen = map_to_screen(tip_x, tip_y, 1920, 1080, margin=0.15)
-        cursor = TipSmoother(alpha=0.5).update_point(*screen)
-```
+Press **D**, then pinch as tightly as you normally do. The overlay line
+`pinch ratio=… min=… state=… fist=…` shows the live ratio, the lowest ratio
+seen this run, whether the controller is pinching/dragging, and whether the
+hand was classified as a fist.
 
-- `process()` returns one `Hand` per detected hand with 21 normalized landmarks,
-  handedness and confidence.
-- Landmark 8 is the index fingertip; `index_tip_px()` gives frame pixels,
-  `index_tip_normalized()` gives 0..1 coordinates.
-- `map_to_screen()` maps the central `[margin, 1 - margin]` region to the whole
-  screen, so the cursor reaches every edge and corner while the hand stays in
-  view. Lower the margin if the hand cannot reach, raise it if the cursor is too
-  twitchy.
-- `TipSmoother` is an EMA filter for the cursor; it resets on tracking loss.
-  `alpha=0.5` measured ~12% less jitter and ~40% smaller jumps; `0.3` is steadier
-  but lags more. Tune live with `--alpha`.
-- `select_hand(hands)` returns the highest-confidence hand. Use it for a
-  single-hand cursor; handedness labels can flicker on hands cut by the frame
-  edge, so do not select by label.
-- Handedness is corrected for the raw camera by default. Pass `mirrored=True`
-  when you feed horizontally flipped frames (do not do both).
-- Camera failures are Member 1's responsibility; this module never touches the camera.
-
-## Live check (webcam)
+If `min` never gets below the start threshold (0.33), raise the start slightly
+and keep the release above it:
 
 ```bash
-python python/live_check.py                     # window, press q
-python python/live_check.py --frames 150 --no-window   # scripted run
+python python/main.py --pinch-threshold 0.40 --release-threshold 0.54
 ```
 
-Shows detection rate, FPS, handedness, fingertip, mapped screen position and a
-small screen preview. On exit it prints detection %, process time, label counts,
-normalized reach, and raw vs smoothed screen jitter. Saves annotated frames to
-the temp dir.
+- `--pinch-threshold` (default 0.33): lower it for an easier pinch, raise it if
+  closed hands click by accident.
+- `--release-threshold` (default 0.47): must be above the start; raise it if a
+  click turns into a drag because the hand does not open far enough.
+- `--hold-threshold` (default 0.25 s): how long a pinch is held before it drags.
+- `--fist-override` (default 0 = off): set it to about 0.18 if the overlay says
+  `fist=yes` while you pinch — a pinch tighter than this then clicks even when
+  the fist classifier disagrees.
+
+The startup line prints the values in use, and invalid combinations are
+rejected before the camera or mouse is opened.
+
+## Hotkeys (work from any window)
+- **Ctrl+Alt+Q** quit
+- **Ctrl+Alt+P** pause / resume (releases any held button)
+- **D** in the camera window: show / hide the diagnostics overlay
+- **Q** in the camera window, Ctrl+C in the terminal, or the pyautogui
+  fail-safe (real mouse pushed into the top-left corner) also stop it.
+
+## Diagnostics overlay
+Press **D**: raw gesture beside the debounced one, pinch ratio, FPS,
+capture-to-mouse-event latency (p50 / p95 over the last 120 frames), the active
+cursor engine (`dll` or `python`) and the paused state. When the foreground
+window belongs to a higher-integrity process the overlay also says
+"Target window is elevated: run as Administrator", because Windows silently
+drops input sent to it.
+
+## Windows notes
+- Windows blocks input into elevated (Administrator) windows unless this app is
+  also run as Administrator (UIPI). The overlay warns when that is the case.
+- Keep one monitor scale per run; the app turns on DPI awareness at start.
+- Multi-monitor: prefer `--backend sendinput`.
 
 ## Tests
+`pip install -r requirements-dev.txt` then `python -m pytest tests`
 
-```bash
-pytest tests -q
-```
+The tests use fake camera / mouse / hand objects, so they run without a webcam
+or a desktop. On Windows three tests skip by design: two need `gcc` on a POSIX
+machine to build `cursor_engine.c`, and one asserts the non-Windows error path.
 
-Tests that need MediaPipe or the model skip automatically when unavailable.
-
-## Branches
-
-Work on `dev/nishanth-kkj9`. Never push to `main`; it is a shared integration branch.
+## Manual smoke test on a real Windows PC
+1. `python python/main.py`, confirm `Cursor engine: C library` after building
+   the DLL (or the fallback message and Python engine when it is stale).
+2. Move with the index finger; pinch quickly for one left click; pinch and hold
+   for drag; release to drop.
+3. Thumb-middle pinch: exactly one right click on release, none during a drag.
+4. Two quick pinches open a folder (double click), not two separate clicks.
+5. Index + middle scroll pose scrolls; entering it during a drag releases the
+   button.
+6. Press D: overlay shows raw/stable gesture, ratio, FPS, latency, engine.
+7. Ctrl+Alt+P pauses (button released), Ctrl+Alt+Q quits from another window.
+8. Focus an elevated window: overlay shows the elevation warning.
