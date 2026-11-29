@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pointer_controller import PointerConfig, right_pinch_ratio  # noqa: E402
 from test_pointer_controller import (  # noqa: E402
     H,
-    MOVE,
     NONE,
     W,
     Rig,
