@@ -123,6 +123,9 @@ class Camera:
         # rate; the capture thread always keeps the newest frame instead.
         self.frame_interval = 1.0 / fps
         self.last_frame_time = 0
+        # When the capture thread produced the newest frame (diagnostics
+        # latency must start here, not when the consumer called read_frame).
+        self.last_capture_time = 0
 
         self.cap = None
         self.is_running = False
@@ -300,10 +303,12 @@ class Camera:
                 frame = cv2.resize(frame, (self.width, self.height))
 
             frame = cv2.flip(frame, 1)
+            captured_at = time.perf_counter()
 
             with self._cond:
                 self._frame = frame
                 self._frame_id += 1
+                self.last_capture_time = captured_at
                 self._cond.notify_all()
 
 

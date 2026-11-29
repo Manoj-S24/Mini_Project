@@ -275,3 +275,22 @@ def test_elevation_warning_clears_when_the_target_is_no_longer_elevated(monkeypa
 def test_unknown_mouse_backend_is_rejected_before_any_windows_call():
     with pytest.raises(SystemExit):
         main.main(["--backend", "trackpad"])
+
+
+def test_latency_starts_when_the_camera_thread_captured_the_frame():
+    """capture-to-mouse-event must start at capture, not at read_frame()."""
+    mouse, ctl = build()
+    state = main.DiagnosticsState()
+
+    class StampedCamera(FakeCamera):
+        last_capture_time = -0.25          # captured 250 ms before the fake clock
+
+    main.run_loop(
+        StampedCamera([True] * 2),
+        ScriptedTracker([[make_hand((0.5, 0.5))]] * 2),
+        ScriptedRecognizer([GestureResult("MOVE")] * 2),
+        ctl, NoKeys(), show=lambda f: False, clock=Clock(), sleep=lambda s: None,
+        max_frames=2, diagnostics=state,
+    )
+
+    assert state.latency.p50() >= 250      # measured from capture, not from the read

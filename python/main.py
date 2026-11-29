@@ -118,7 +118,11 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
 
         success, frame = camera.read_frame()
         now = clock()
-        captured_at = getattr(camera, "last_frame_time", now)
+        # Latency starts when the capture thread produced the frame. Fall back
+        # to the read timestamp, then to now, for cameras (or fakes) without one.
+        captured_at = getattr(camera, "last_capture_time", 0)
+        if not captured_at:
+            captured_at = getattr(camera, "last_frame_time", 0) or now
 
         # Camera has no new frame (it reconnects by itself in its own thread):
         # keep the window and hotkeys alive and let the grace timer run.
