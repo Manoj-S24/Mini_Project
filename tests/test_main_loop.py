@@ -294,3 +294,48 @@ def test_latency_starts_when_the_camera_thread_captured_the_frame():
     )
 
     assert state.latency.p50() >= 250      # measured from capture, not from the read
+
+
+def test_gesture_thresholds_can_be_tuned_from_the_command_line():
+    args = main.build_parser().parse_args([
+        "--pinch-threshold", "0.42",
+        "--release-threshold", "0.55",
+        "--hold-threshold", "0.30",
+        "--fist-override", "0.20",
+    ])
+    cfg = main.config_from_args(args)
+    assert cfg.pinch_threshold == pytest.approx(0.42)
+    assert cfg.release_threshold == pytest.approx(0.55)
+    assert cfg.hold_threshold == pytest.approx(0.30)
+    assert cfg.fist_override_ratio == pytest.approx(0.20)
+
+
+def test_invalid_thresholds_are_rejected_before_any_windows_call():
+    assert main.main(["--pinch-threshold", "0.50", "--release-threshold", "0.40"]) == 2
+
+
+def test_run_loop_reports_fist_min_ratio_and_pinch_state(monkeypatch):
+    monkeypatch.setattr(main, "draw_overlay", lambda frame, state: frame)
+    mouse = FakeMouse()
+    ctl = PointerController(
+        mouse, PythonCursorEngine(clock=lambda: 0.0), (1920, 1080),
+        PointerConfig(fist_override_ratio=0.18),
+    )
+    state = main.DiagnosticsState()
+
+    class FistRecognizer(ScriptedRecognizer):
+        def is_fist(self, hand):
+            return True
+
+    main.run_loop(
+        FakeCamera([True] * 3),
+        ScriptedTracker([[make_hand((0.5, 0.5), pinch=0.10)]] * 3),
+        FistRecognizer([GestureResult("NONE")] * 3),
+        ctl, NoKeys(), show=lambda f: False, clock=Clock(), sleep=lambda s: None,
+        max_frames=3, diagnostics=state,
+    )
+
+    assert state.fist is True
+    assert ctl.pinching is True                          # tight pinch wins over the fist
+    assert state.min_ratio == pytest.approx(0.10)
+    assert state.pinch_state == "pinching"

@@ -11,7 +11,8 @@ The click / drag / scroll behaviour is the one from the original main.py:
     (a time window, so the lookback is identical at 15 and 60 fps);
   * a short pinch is one click, a pinch held for hold_threshold seconds drags;
   * a thumb-middle pinch is one right click, released with its own hysteresis;
-  * a closed fist is never a pinch;
+  * a closed fist is never a pinch, unless the fingertips are so close that it
+    is really a pinch wearing a fist's silhouette (fist_override_ratio);
   * two-finger "scroll mode" scrolls joystick-style and never leaves a button held.
 
 Added safety behaviour (plan sections 11, 12 and 25):
@@ -40,6 +41,9 @@ class PointerConfig:
     hold_threshold: float = 0.25        # s a pinch must be held to start a drag
     pinch_threshold: float = 0.33       # start pinch (ratio of knuckle width)
     release_threshold: float = 0.47     # end pinch (hysteresis)
+    # Opt-in: a thumb-index distance tighter than this clicks even if the other
+    # fingers curl like a fist. 0 (default) keeps "a closed fist never clicks".
+    fist_override_ratio: float = 0.0
     right_pinch_threshold: float = 0.28  # start thumb-middle pinch
     right_release_threshold: float = 0.40  # end it (hysteresis, one click)
     double_click_window: float = 0.40   # s: pair two short pinches into a double click
@@ -54,6 +58,11 @@ class PointerConfig:
     def __post_init__(self):
         if not 0.0 < self.pinch_threshold < self.release_threshold:
             raise ValueError("need 0 < pinch_threshold < release_threshold")
+        if not (
+            math.isfinite(self.fist_override_ratio)
+            and 0.0 <= self.fist_override_ratio < self.pinch_threshold
+        ):
+            raise ValueError("fist_override_ratio must be in [0, pinch_threshold)")
         if not (
             math.isfinite(self.right_pinch_threshold)
             and math.isfinite(self.right_release_threshold)
@@ -138,6 +147,7 @@ class PointerController:
         self._right_await_neutral = False
         self.last_pinch_ratio: float | None = None
         self.last_right_ratio: float | None = None
+        self.min_pinch_ratio: float | None = None
         self._reset_pointer_state()
 
     # ------------------------------------------------------------------
@@ -300,6 +310,8 @@ class PointerController:
         cfg = self.cfg
         distance = pinch_ratio(hand, frame_w, frame_h)
         self.last_pinch_ratio = distance
+        if self.min_pinch_ratio is None or distance < self.min_pinch_ratio:
+            self.min_pinch_ratio = distance
 
         # After a tracking loss the hand must open once before a pinch counts.
         if self._await_neutral and distance > cfg.release_threshold:
@@ -309,7 +321,10 @@ class PointerController:
             not self.pinching
             and not self._await_neutral
             and distance < cfg.pinch_threshold
-            and not is_fist()
+            # A very tight thumb-index contact is a pinch even when the other
+            # fingers are curled enough for the fist classifier: a fist's
+            # fingertips are not this close to each other.
+            and (distance < cfg.fist_override_ratio or not is_fist())
         ):
             self.pinching = True
             self.dragging = False

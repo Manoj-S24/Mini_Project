@@ -75,6 +75,9 @@ class DiagnosticsState:
     raw_gesture: str = "NONE"
     stable_gesture: str = "NONE"
     pinch_ratio: float | None = None
+    min_ratio: float | None = None
+    pinch_state: str = "idle"
+    fist: bool = False
     fps: float = 0.0
     engine: str = "python"
     paused: bool = False
@@ -84,10 +87,15 @@ class DiagnosticsState:
 
 def _lines(state: DiagnosticsState) -> list[tuple[str, tuple[int, int, int]]]:
     ratio = "--" if state.pinch_ratio is None else f"{state.pinch_ratio:.2f}"
+    minimum = "--" if state.min_ratio is None else f"{state.min_ratio:.2f}"
+    fist = "yes" if state.fist else "no"
     lines = [
         ("DIAGNOSTICS  (d to hide)", COLOR_TITLE),
         (f"gesture raw={state.raw_gesture} stable={state.stable_gesture}", COLOR_NORMAL),
-        (f"pinch ratio={ratio}", COLOR_NORMAL),
+        (
+            f"pinch ratio={ratio} min={minimum} state={state.pinch_state} fist={fist}",
+            COLOR_NORMAL,
+        ),
         (f"fps={state.fps:.1f}", COLOR_NORMAL),
         (
             f"latency p50={state.latency.p50():.1f}ms "

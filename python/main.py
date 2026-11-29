@@ -148,6 +148,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         tracker.draw(frame, hands)
         hand = usable_hand(hands, controller.cfg.min_hand_score)
 
+        fist = False
         if hand is None:
             status = controller.no_hand(now)
             if status.tracking_lost:
@@ -155,14 +156,23 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             diag.raw_gesture = "NONE"
         else:
             result = recognizer.process(hand)
+            is_fist = getattr(recognizer, "is_fist", None)
+            fist = bool(is_fist(hand)) if is_fist is not None else False
             status = controller.update(
-                hand, result, lambda: recognizer.is_fist(hand),
+                hand, result, lambda: fist,
                 frame_w, frame_h, now, dt,
             )
             diag.raw_gesture = getattr(recognizer, "last_raw_gesture", "NONE")
 
+        diag.fist = fist
         diag.stable_gesture = status.label
         diag.pinch_ratio = getattr(controller, "last_pinch_ratio", None)
+        diag.min_ratio = getattr(controller, "min_pinch_ratio", None)
+        diag.pinch_state = (
+            "dragging" if controller.dragging
+            else "pinching" if controller.pinching
+            else "idle"
+        )
         diag.fps = fps
         diag.paused = controller.paused
         diag.latency.add((clock() - captured_at) * 1000.0)
@@ -194,14 +204,49 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             return
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Camera-only gesture pointer for Windows")
     parser.add_argument("--camera", type=int, default=None, help="camera index (default: first working camera)")
     parser.add_argument(
         "--backend", choices=("pyautogui", "sendinput"), default="pyautogui",
         help="mouse backend (default: pyautogui; sendinput covers all monitors)",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--pinch-threshold", type=float, default=PointerConfig.pinch_threshold,
+        help="thumb-index ratio that starts a pinch (default: %(default)s; raise it if pinches are missed)",
+    )
+    parser.add_argument(
+        "--release-threshold", type=float, default=PointerConfig.release_threshold,
+        help="ratio that ends a pinch; must be above --pinch-threshold (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--hold-threshold", type=float, default=PointerConfig.hold_threshold,
+        help="seconds a pinch must be held to start a drag (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--fist-override", type=float, default=PointerConfig.fist_override_ratio,
+        help="ratios tighter than this click even if the hand looks like a fist (default: %(default)s = disabled)",
+    )
+    return parser
+
+
+def config_from_args(args) -> PointerConfig:
+    """Turn the tuning flags into a validated PointerConfig."""
+    return PointerConfig(
+        pinch_threshold=args.pinch_threshold,
+        release_threshold=args.release_threshold,
+        hold_threshold=args.hold_threshold,
+        fist_override_ratio=args.fist_override,
+    )
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        config = config_from_args(args)
+    except ValueError as error:
+        print(f"Invalid gesture settings: {error}")
+        return 2
 
     try:
         mouse = create_mouse(args.backend)
@@ -222,11 +267,17 @@ def main(argv=None) -> int:
         camera = open_camera(args.camera)
         tracker = HandTracker(max_hands=1, mirrored=True)
         recognizer = GestureRecognizer()
-        controller = PointerController(mouse, engine, screen, PointerConfig())
+        controller = PointerController(mouse, engine, screen, config)
 
         print(
             "Running. Q = quit, Ctrl+Alt+Q = quit anywhere, "
             "Ctrl+Alt+P = pause/resume, D = diagnostics overlay."
+        )
+        print(
+            f"Pinch: start < {config.pinch_threshold:.2f}, "
+            f"release > {config.release_threshold:.2f}, "
+            f"hold {config.hold_threshold:.2f} s, "
+            f"fist override {config.fist_override_ratio:.2f}"
         )
         run_loop(
             camera, tracker, recognizer, controller, Hotkeys(), cv2_show,

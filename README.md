@@ -45,6 +45,32 @@ left click, drag, scroll mode or fist is active. A short pinch is one left
 click; two short pinches inside `PointerConfig.double_click_window` become one
 double click (set it to 0 to disable pairing).
 
+## Tuning the left click (when a pinch is missed)
+
+Press **D**, then pinch as tightly as you normally do. The overlay line
+`pinch ratio=… min=… state=… fist=…` shows the live ratio, the lowest ratio
+seen this run, whether the controller is pinching/dragging, and whether the
+hand was classified as a fist.
+
+If `min` never gets below the start threshold (0.33), raise the start slightly
+and keep the release above it:
+
+```bash
+python python/main.py --pinch-threshold 0.40 --release-threshold 0.54
+```
+
+- `--pinch-threshold` (default 0.33): lower it for an easier pinch, raise it if
+  closed hands click by accident.
+- `--release-threshold` (default 0.47): must be above the start; raise it if a
+  click turns into a drag because the hand does not open far enough.
+- `--hold-threshold` (default 0.25 s): how long a pinch is held before it drags.
+- `--fist-override` (default 0 = off): set it to about 0.18 if the overlay says
+  `fist=yes` while you pinch — a pinch tighter than this then clicks even when
+  the fist classifier disagrees.
+
+The startup line prints the values in use, and invalid combinations are
+rejected before the camera or mouse is opened.
+
 ## Hotkeys (work from any window)
 - **Ctrl+Alt+Q** quit
 - **Ctrl+Alt+P** pause / resume (releases any held button)

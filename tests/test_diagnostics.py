@@ -69,6 +69,9 @@ def test_overlay_reports_every_diagnostic(monkeypatch):
         raw_gesture="MOVE",
         stable_gesture="SCROLL_MODE",
         pinch_ratio=0.412,
+        min_ratio=0.286,
+        pinch_state="pinching",
+        fist=True,
         fps=58.4,
         engine="dll",
         paused=True,
@@ -81,6 +84,7 @@ def test_overlay_reports_every_diagnostic(monkeypatch):
     joined = "\n".join(texts)
     assert "raw=MOVE" in joined and "stable=SCROLL_MODE" in joined
     assert "0.41" in joined
+    assert "min=0.29" in joined and "state=pinching" in joined and "fist=yes" in joined
     assert "58.4" in joined
     assert "p50=" in joined and "p95=" in joined and "120" in joined
     assert "dll" in joined
