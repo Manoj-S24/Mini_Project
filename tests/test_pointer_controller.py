@@ -31,7 +31,10 @@ class FakeMouse:
         self.events.append(("up",))
 
     def click(self):
-        self.events.append(("click",))
+        self.events.append(("click", *self._pos))
+
+    def right_click(self):
+        self.events.append(("right_click", *self._pos))
 
     def scroll(self, units):
         self.events.append(("scroll", units))
@@ -59,8 +62,12 @@ class FakeEngine:
         self.resets += 1
 
 
-def make_hand(tip=(0.5, 0.5), pinch=None, score=0.9):
-    """pinch=None -> open hand; pinch=r -> thumb-index distance = r knuckle widths."""
+def make_hand(tip=(0.5, 0.5), pinch=None, score=0.9, middle_pinch=None):
+    """Build a hand for the state machine.
+
+    pinch        -- None = open, r = thumb-index distance in knuckle widths
+    middle_pinch -- None = open, r = thumb-middle distance in knuckle widths
+    """
     lm = [(0.0, 0.0, 0.0)] * 21
     lm = list(lm)
     lm[5] = (0.4, 0.5, 0.0)
@@ -68,6 +75,8 @@ def make_hand(tip=(0.5, 0.5), pinch=None, score=0.9):
     lm[8] = (tip[0], tip[1], 0.0)
     ratio = 1.0 if pinch is None else pinch
     lm[4] = (tip[0] + ratio * 0.2, tip[1], 0.0)
+    middle_ratio = 1.0 if middle_pinch is None else middle_pinch
+    lm[12] = (lm[4][0] + middle_ratio * 0.2, tip[1], 0.0)
     return Hand(landmarks=tuple(lm), handedness="Right", score=score)
 
 

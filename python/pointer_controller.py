@@ -9,6 +9,7 @@ The click / drag / scroll behaviour is the one from the original main.py:
     with hysteresis (start below pinch_threshold, end above release_threshold);
   * the cursor freezes at where you aimed a few frames ago while pinching;
   * a short pinch is one click, a pinch held for hold_threshold seconds drags;
+  * a thumb-middle pinch is one right click, released with its own hysteresis;
   * a closed fist is never a pinch;
   * two-finger "scroll mode" scrolls joystick-style and never leaves a button held.
 
@@ -38,6 +39,8 @@ class PointerConfig:
     hold_threshold: float = 0.25        # s a pinch must be held to start a drag
     pinch_threshold: float = 0.33       # start pinch (ratio of knuckle width)
     release_threshold: float = 0.47     # end pinch (hysteresis)
+    right_pinch_threshold: float = 0.28  # start thumb-middle pinch
+    right_release_threshold: float = 0.40  # end it (hysteresis, one click)
     scroll_speed: int = 200             # wheel units per scroll tick
     scroll_ticks_per_sec: float = 6.0   # ticks/s at scroll_amount 1.0
     smoothing_alpha: float = 0.8        # max weight of the newest sample
@@ -49,6 +52,14 @@ class PointerConfig:
     def __post_init__(self):
         if not 0.0 < self.pinch_threshold < self.release_threshold:
             raise ValueError("need 0 < pinch_threshold < release_threshold")
+        if not (
+            math.isfinite(self.right_pinch_threshold)
+            and math.isfinite(self.right_release_threshold)
+            and 0.0 < self.right_pinch_threshold < self.right_release_threshold
+        ):
+            raise ValueError(
+                "need 0 < right_pinch_threshold < right_release_threshold"
+            )
         if not (math.isfinite(self.hold_threshold) and self.hold_threshold > 0):
             raise ValueError("hold_threshold must be positive")
         if not 0.0 < self.active_region <= 1.0:
@@ -91,6 +102,22 @@ def pinch_ratio(hand, frame_w: int, frame_h: int) -> float:
     return math.dist(pt(4), pt(8)) / max(knuckle_width, 1e-6)
 
 
+def right_pinch_ratio(hand, frame_w: int, frame_h: int) -> float:
+    """Thumb-tip to middle-tip distance divided by knuckle width.
+
+    Same normalisation as pinch_ratio, so the right click does not depend on
+    hand size or distance from the camera. The index finger is not involved,
+    which keeps the two gestures independent.
+    """
+    lm = hand.landmarks
+
+    def pt(i):
+        return (lm[i][0] * frame_w, lm[i][1] * frame_h)
+
+    knuckle_width = math.dist(pt(5), pt(17))
+    return math.dist(pt(4), pt(12)) / max(knuckle_width, 1e-6)
+
+
 class PointerController:
     def __init__(self, mouse, engine, screen_size, config: PointerConfig | None = None):
         self.mouse = mouse
@@ -104,6 +131,9 @@ class PointerController:
         self._lost_since: float | None = None
         self._lost_confirmed = False
         self._await_neutral = False
+        self._right_await_neutral = False
+        self.last_pinch_ratio: float | None = None
+        self.last_right_ratio: float | None = None
         self._reset_pointer_state()
 
     # ------------------------------------------------------------------
@@ -112,6 +142,7 @@ class PointerController:
 
     def _reset_pointer_state(self) -> None:
         self.pinching = False
+        self.right_pinching = False
         self.dragging = False
         self.pinch_start = 0.0
         self.pinch_anchor = None      # cursor position frozen at pinch start
@@ -134,6 +165,7 @@ class PointerController:
     def resume(self) -> None:
         self.paused = False
         self._await_neutral = True
+        self._right_await_neutral = True
 
     def toggle_pause(self) -> bool:
         if self.paused:
@@ -162,6 +194,7 @@ class PointerController:
             self.release_all()
             self.engine.reset()
             self._await_neutral = True
+            self._right_await_neutral = True
             self._lost_confirmed = True
 
         return FrameStatus("NO HAND", tracking_lost=newly_lost)
@@ -189,6 +222,7 @@ class PointerController:
             self._scroll_acc = 0.0
             self._last_scroll_dir = "NONE"
             self._pinch(hand, is_fist, frame_w, frame_h, now)
+            self._right_pinch(hand, is_fist, frame_w, frame_h)
 
         if self.dragging:
             label = "DRAGGING"
@@ -211,6 +245,7 @@ class PointerController:
             self.mouse.up()
         self.dragging = False
         self.pinching = False
+        self.right_pinching = False
         self.pinch_anchor = None
         self.drag_offset = None
         self.cursor_history.clear()
@@ -248,6 +283,7 @@ class PointerController:
     def _pinch(self, hand, is_fist, frame_w: int, frame_h: int, now: float) -> None:
         cfg = self.cfg
         distance = pinch_ratio(hand, frame_w, frame_h)
+        self.last_pinch_ratio = distance
 
         # After a tracking loss the hand must open once before a pinch counts.
         if self._await_neutral and distance > cfg.release_threshold:
@@ -289,6 +325,43 @@ class PointerController:
                 self.mouse.down()
                 self.dragging = True
                 self.drag_offset = None
+
+    # ------------------------------------------------------------------
+    # Right click: thumb-middle pinch
+    # ------------------------------------------------------------------
+
+    def _right_pinch(self, hand, is_fist, frame_w: int, frame_h: int) -> None:
+        """One right click when the thumb-middle pinch opens.
+
+        It is a separate gesture, so it is ignored while the left button is
+        busy (left pinch, drag), while scrolling, or while the hand is a fist:
+        firing a right click in those states would cancel the action the user
+        is already performing. Hysteresis: start below 0.28, release above
+        0.40, so a finger hovering around the threshold cannot chatter.
+        """
+        cfg = self.cfg
+        distance = right_pinch_ratio(hand, frame_w, frame_h)
+        self.last_right_ratio = distance
+
+        # After a tracking loss the fingers must open once, exactly like the
+        # left pinch, otherwise a hand that reappears pinched fires a click.
+        if self._right_await_neutral and distance > cfg.right_release_threshold:
+            self._right_await_neutral = False
+
+        busy = self.pinching or self.dragging or self._await_neutral
+
+        if not self.right_pinching:
+            if (
+                not busy
+                and not self._right_await_neutral
+                and distance < cfg.right_pinch_threshold
+                and not is_fist()
+            ):
+                self.right_pinching = True
+        elif distance > cfg.right_release_threshold:
+            self.right_pinching = False
+            if not busy and not is_fist():
+                self.mouse.right_click()
 
     # ------------------------------------------------------------------
     # Cursor movement

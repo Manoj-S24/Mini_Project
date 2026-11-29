@@ -135,6 +135,9 @@ class WindowsMouse:
     def click(self) -> None:
         self._pg.click(button="left")
 
+    def right_click(self) -> None:
+        self._pg.click(button="right")
+
     def scroll(self, units: int) -> None:
         """Vertical wheel; positive = up (WHEEL_DELTA = 120 per notch)."""
         self._pg.scroll(units)
