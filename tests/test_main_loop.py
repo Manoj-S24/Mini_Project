@@ -4,6 +4,7 @@ Also proves that importing main has no side effects (it used to load the DLL,
 call pyautogui and open Windows APIs at import time).
 """
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -85,6 +86,27 @@ def build(mouse=None):
 
 def test_importing_main_is_side_effect_free():
     assert callable(main.main) and callable(main.run_loop)
+
+
+def test_importing_main_in_a_fresh_process_touches_no_os_api():
+    """The old main loaded the DLL, called pyautogui and opened WinDLL at import."""
+    root = Path(__file__).resolve().parents[1]
+    code = (
+        "import ctypes, sys\n"
+        "calls = []\n"
+        "if hasattr(ctypes, 'WinDLL'):\n"
+        "    ctypes.WinDLL = lambda *a, **k: calls.append(a) or None\n"
+        "sys.path.insert(0, 'python')\n"
+        "import main\n"
+        "assert not calls, calls\n"
+        "assert 'pyautogui' not in sys.modules, 'pyautogui imported at import time'\n"
+        "print('ok')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
 
 
 def test_full_session_move_click_drag_loss_and_stop_hotkey():
