@@ -17,6 +17,12 @@ from cursor_filter import (  # noqa: E402
     load_engine,
 )
 
+HAS_GCC = shutil.which("gcc") is not None
+IS_WINDOWS = sys.platform == "win32"
+LIB_SUFFIX = ".dll" if IS_WINDOWS else ".so"
+SHARED = ["-shared"] if IS_WINDOWS else ["-shared", "-fPIC"]
+MATH_LIB = [] if IS_WINDOWS else ["-lm"]
+
 
 class FakeClock:
     def __init__(self):
@@ -101,10 +107,7 @@ def test_load_engine_falls_back_when_library_is_missing_or_unloadable(tmp_path):
     assert len(messages) == 2 and all("Python engine" in m for m in messages)
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("gcc") is None,
-    reason="needs gcc on a POSIX machine to build cursor_engine.c",
-)
+@pytest.mark.skipif(not HAS_GCC, reason="needs gcc to build cursor_engine.c")
 def test_outdated_library_is_rejected_not_silently_used(tmp_path):
     """The DLL committed on the test branch predates the One Euro filter and
     lacks set_smoothing_params; using it would make tuning a silent no-op."""
@@ -114,8 +117,8 @@ def test_outdated_library_is_rejected_not_silently_used(tmp_path):
         "void smooth_coordinates(float x,float y,float a,float*ox,float*oy){*ox=x;*oy=y;}\n"
         "void reset_smoothing(void){}\n"
     )
-    lib = tmp_path / "old.so"
-    subprocess.run(["gcc", "-shared", "-fPIC", "-o", str(lib), str(src)], check=True)
+    lib = tmp_path / f"old{LIB_SUFFIX}"
+    subprocess.run(["gcc", *SHARED, "-o", str(lib), str(src)], check=True)
 
     messages = []
     engine = load_engine(lib, log=messages.append)
@@ -123,15 +126,12 @@ def test_outdated_library_is_rejected_not_silently_used(tmp_path):
     assert "Rebuild" in messages[0] and "set_smoothing_params" in messages[0]
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("gcc") is None,
-    reason="needs gcc on a POSIX machine to build cursor_engine.c",
-)
+@pytest.mark.skipif(not HAS_GCC, reason="needs gcc to build cursor_engine.c")
 def test_python_port_matches_the_real_c_engine(tmp_path):
-    lib = tmp_path / "cursor_engine.so"
+    lib = tmp_path / f"cursor_engine{LIB_SUFFIX}"
     subprocess.run(
-        ["gcc", "-O2", "-shared", "-fPIC", "-o", str(lib),
-         str(PYTHON_DIR / "cursor_engine.c"), "-lm"],
+        ["gcc", "-O2", *SHARED, "-o", str(lib),
+         str(PYTHON_DIR / "cursor_engine.c"), *MATH_LIB],
         check=True,
     )
     c_engine = DllCursorEngine(lib)
