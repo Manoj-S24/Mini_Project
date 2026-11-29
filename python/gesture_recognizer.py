@@ -81,6 +81,8 @@ class GestureRecognizer:
         self._candidate = None
         self._count = 0
         self._stable = "NONE"
+        # Last single-frame classification, before debounce (diagnostics overlay).
+        self.last_raw_gesture = "NONE"
 
         self._scroll_anchor = None
 
@@ -205,7 +207,8 @@ class GestureRecognizer:
 
     def process(self, hand):
 
-        gesture = self._debounce(self.classify_gesture(hand))
+        self.last_raw_gesture = self.classify_gesture(hand)
+        gesture = self._debounce(self.last_raw_gesture)
 
         if gesture != "SCROLL_MODE":
             self._scroll_anchor = None
@@ -276,5 +279,6 @@ class GestureRecognizer:
         self._candidate = None
         self._count = 0
         self._stable = "NONE"
+        self.last_raw_gesture = "NONE"
         for name in self._extended:
             self._extended[name] = False

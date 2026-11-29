@@ -6,6 +6,7 @@ Camera -> hand landmarks -> gesture -> pointer state machine -> Windows mouse.
 
 Stop: Q in the camera window, Ctrl+Alt+Q anywhere, or Ctrl+C in the terminal.
 Pause / resume (to type on the keyboard): Ctrl+Alt+P.
+Diagnostics overlay: D in the camera window.
 
 Importing this module has no side effects; everything starts in main().
 """
@@ -21,6 +22,7 @@ import cv2
 
 from camera import Camera
 from cursor_filter import load_engine
+from diagnostics import DiagnosticsState, draw_overlay
 from gesture_recognizer import GestureRecognizer
 from hand_tracker import HandTracker, select_hand
 from pointer_controller import PointerConfig, PointerController
@@ -49,11 +51,27 @@ def usable_hand(hands, min_score):
     return hand
 
 
-def cv2_show(frame) -> bool:
-    """Show a frame (None just keeps the window responsive); True = quit."""
+def cv2_show(frame):
+    """Show a frame (None keeps the window responsive).
+
+    Returns True to quit, "overlay" to toggle the diagnostics panel, else False.
+    """
     if frame is not None:
         cv2.imshow(WINDOW_TITLE, frame)
-    return (cv2.waitKey(1) & 0xFF) == ord("q")
+    key = cv2.waitKey(1) & 0xFF
+    if key == ord("q"):
+        return True
+    if key == ord("d"):
+        return "overlay"
+    return False
+
+
+def apply_ui_action(action, state: DiagnosticsState) -> bool:
+    """Handle what show() returned; True means the loop must quit."""
+    if action == "overlay":
+        state.visible = not state.visible
+        return False
+    return bool(action)
 
 
 def open_camera(index=None):
@@ -77,12 +95,15 @@ def open_camera(index=None):
 
 
 def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
-             clock=time.perf_counter, sleep=time.sleep, max_frames=None) -> None:
+             clock=time.perf_counter, sleep=time.sleep, max_frames=None,
+             diagnostics=None) -> None:
     """The real-time loop. All collaborators are injected so it can be tested."""
     frame_size = (0, 0)
     fps = 0.0
     previous = clock()
     iterations = 0
+    diag = diagnostics if diagnostics is not None else DiagnosticsState()
+    diag.engine = getattr(getattr(controller, "engine", None), "name", "python")
 
     while max_frames is None or iterations < max_frames:
         iterations += 1
@@ -95,6 +116,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
 
         success, frame = camera.read_frame()
         now = clock()
+        captured_at = getattr(camera, "last_frame_time", now)
 
         # Camera has no new frame (it reconnects by itself in its own thread):
         # keep the window and hotkeys alive and let the grace timer run.
@@ -102,7 +124,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             status = controller.no_hand(now)
             if status.tracking_lost:
                 recognizer.reset()
-            if show(None):
+            if apply_ui_action(show(None), diag):
                 return
             sleep(0.005)
             continue
@@ -124,12 +146,20 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             status = controller.no_hand(now)
             if status.tracking_lost:
                 recognizer.reset()
+            diag.raw_gesture = "NONE"
         else:
             result = recognizer.process(hand)
             status = controller.update(
                 hand, result, lambda: recognizer.is_fist(hand),
                 frame_w, frame_h, now, dt,
             )
+            diag.raw_gesture = getattr(recognizer, "last_raw_gesture", "NONE")
+
+        diag.stable_gesture = status.label
+        diag.pinch_ratio = getattr(controller, "last_pinch_ratio", None)
+        diag.fps = fps
+        diag.paused = controller.paused
+        diag.latency.add((clock() - captured_at) * 1000.0)
 
         color = (0, 0, 255) if status.label in ("NO HAND", "PAUSED") else (0, 255, 0)
         draw_text(frame, f"Gesture: {status.label}", (20, 100), 0.8, color)
@@ -144,7 +174,9 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         draw_text(frame, f"FPS: {fps:.1f}", (10, 30), 0.7, (0, 255, 0))
         draw_text(frame, f"Hands detected: {len(hands)}", (10, 60), 0.7, (0, 255, 0))
 
-        if show(frame):
+        draw_overlay(frame, diag)
+
+        if apply_ui_action(show(frame), diag):
             return
 
 
@@ -174,7 +206,10 @@ def main(argv=None) -> int:
         recognizer = GestureRecognizer()
         controller = PointerController(mouse, engine, screen, PointerConfig())
 
-        print("Running. Q = quit, Ctrl+Alt+Q = quit anywhere, Ctrl+Alt+P = pause/resume.")
+        print(
+            "Running. Q = quit, Ctrl+Alt+Q = quit anywhere, "
+            "Ctrl+Alt+P = pause/resume, D = diagnostics overlay."
+        )
         run_loop(camera, tracker, recognizer, controller, Hotkeys(), cv2_show)
 
     except KeyboardInterrupt:

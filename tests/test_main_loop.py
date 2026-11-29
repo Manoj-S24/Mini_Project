@@ -174,3 +174,32 @@ def test_low_confidence_hand_is_ignored():
     assert main.usable_hand([make_hand(score=0.3)], 0.6) is None
     assert main.usable_hand([make_hand(score=0.3), make_hand(score=0.8)], 0.6).score == 0.8
     assert main.usable_hand([], 0.6) is None
+
+
+def test_overlay_toggle_latency_and_engine_are_wired(monkeypatch):
+    drawn = []
+    monkeypatch.setattr(
+        main, "draw_overlay", lambda frame, state: drawn.append(state.visible) or frame
+    )
+    mouse, ctl = build()
+    state = main.DiagnosticsState()
+    calls = {"n": 0}
+
+    def show(frame):
+        calls["n"] += 1
+        return "overlay" if calls["n"] == 1 else False
+
+    main.run_loop(
+        FakeCamera([True] * 6),
+        ScriptedTracker([[make_hand((0.5, 0.5))]] * 6),
+        ScriptedRecognizer([GestureResult("MOVE")] * 6),
+        ctl, NoKeys(), show=show, clock=Clock(), sleep=lambda s: None,
+        max_frames=6, diagnostics=state,
+    )
+
+    assert state.visible is True                           # 'd' toggled it on
+    assert drawn[0] is False and drawn[-1] is True         # drawn every frame
+    assert len(state.latency) == 6                         # capture -> mouse event
+    assert state.engine == "python"
+    assert state.fps > 0 and state.stable_gesture == "MOVE"
+    assert state.paused is False
