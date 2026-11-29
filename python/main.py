@@ -301,7 +301,7 @@ def main():
                 # 3. Handle the two-finger scroll mode.
                 if gesture == "SCROLL_MODE":
 
-                    # Never leave the mouse button held while switching to scroll.
+                # Never leave the mouse button held while switching to scroll.
                     if dragging:
                         pyautogui.mouseUp(button="left")
 
