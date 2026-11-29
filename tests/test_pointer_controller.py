@@ -131,7 +131,7 @@ def test_move_follows_fingertip_and_stays_off_corners():
 def test_short_pinch_is_exactly_one_click_where_you_aimed():
     rig = Rig()
     rig.aim(frames=6)
-    aimed = rig.ctl.cursor_history[0]
+    aimed = rig.ctl.cursor_history[0][1:]
     rig.mouse.events.clear()
 
     for _ in range(3):                                   # 0.1 s < hold 0.25 s
@@ -166,7 +166,7 @@ def test_hysteresis_between_thresholds_keeps_the_pinch():
 def test_hold_becomes_drag_without_a_jump_then_releases_once():
     rig = Rig()
     rig.aim(tip=(0.5, 0.5))
-    anchor_before = rig.ctl.cursor_history[0]
+    anchor_before = rig.ctl.cursor_history[0][1:]
     for _ in range(10):                                  # 0.33 s >= hold 0.25 s
         rig.step(make_hand((0.5, 0.5), pinch=0.1), NONE)
     assert rig.ctl.dragging and len(rig.mouse.kinds("down")) == 1
@@ -297,7 +297,7 @@ def test_release_all_is_safe_when_nothing_is_held():
         {"hold_threshold": 0.0},
         {"active_region": 0.0},
         {"smoothing_alpha": 1.5},
-        {"pinch_anchor_frames": 0},
+        {"pinch_anchor_seconds": 0},
         {"min_hand_score": 2.0},
         {"lost_grace": -1.0},
     ],

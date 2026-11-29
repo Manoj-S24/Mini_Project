@@ -7,7 +7,8 @@ with a fake mouse and recorded landmarks (project plan, section 27).
 The click / drag / scroll behaviour is the one from the original main.py:
   * pinch = thumb-index distance / knuckle width (distance independent),
     with hysteresis (start below pinch_threshold, end above release_threshold);
-  * the cursor freezes at where you aimed a few frames ago while pinching;
+  * the cursor freezes at where you aimed about 200 ms ago while pinching
+    (a time window, so the lookback is identical at 15 and 60 fps);
   * a short pinch is one click, a pinch held for hold_threshold seconds drags;
   * a thumb-middle pinch is one right click, released with its own hysteresis;
   * a closed fist is never a pinch;
@@ -46,7 +47,7 @@ class PointerConfig:
     scroll_ticks_per_sec: float = 6.0   # ticks/s at scroll_amount 1.0
     smoothing_alpha: float = 0.8        # max weight of the newest sample
     active_region: float = 1.0          # centred fraction of frame -> screen
-    pinch_anchor_frames: int = 5        # click lands where you aimed N frames ago
+    pinch_anchor_seconds: float = 0.20  # click lands where you aimed this long ago
     min_hand_score: float = 0.6         # below this the hand is ignored
     lost_grace: float = 0.20            # s a missing hand keeps its state
 
@@ -69,8 +70,8 @@ class PointerConfig:
             raise ValueError("active_region must be in (0, 1]")
         if not 0.0 < self.smoothing_alpha <= 1.0:
             raise ValueError("smoothing_alpha must be in (0, 1]")
-        if self.pinch_anchor_frames < 1:
-            raise ValueError("pinch_anchor_frames must be >= 1")
+        if not (math.isfinite(self.pinch_anchor_seconds) and self.pinch_anchor_seconds > 0):
+            raise ValueError("pinch_anchor_seconds must be finite and positive")
         if not 0.0 <= self.min_hand_score <= 1.0:
             raise ValueError("min_hand_score must be in [0, 1]")
         if self.lost_grace < 0:
@@ -152,7 +153,8 @@ class PointerController:
         self.pinch_start = 0.0
         self.pinch_anchor = None      # cursor position frozen at pinch start
         self.drag_offset = None       # keeps the cursor from jumping on drag start
-        self.cursor_history = deque(maxlen=self.cfg.pinch_anchor_frames)
+        # (timestamp, screen_x, screen_y) for the last pinch_anchor_seconds.
+        self.cursor_history = deque()
         self._scroll_acc = 0.0
         self._last_scroll_dir = "NONE"
 
@@ -161,6 +163,13 @@ class PointerController:
         if self.dragging:
             self.mouse.up()
         self._reset_pointer_state()
+
+    def _prune_history(self, now: float) -> None:
+        """Drop samples older than the anchor window (bounds memory and makes
+        the anchor a fixed lookback in seconds, not in frames)."""
+        cutoff = now - self.cfg.pinch_anchor_seconds
+        while self.cursor_history and self.cursor_history[0][0] < cutoff:
+            self.cursor_history.popleft()
 
     def pause(self) -> None:
         self.release_all()
@@ -236,7 +245,7 @@ class PointerController:
         else:
             label = gesture
 
-        cursor, tip = self._move(hand, gesture)
+        cursor, tip = self._move(hand, gesture, now)
 
         return FrameStatus(label, cursor, tip, scroll_direction)
 
@@ -307,10 +316,11 @@ class PointerController:
             self.drag_offset = None
             self.pinch_start = now
 
-            # Freeze the cursor where you were aiming a few frames ago,
+            # Freeze the cursor where you were aiming about 200 ms ago,
             # before the fingers started closing.
+            self._prune_history(now)
             if self.cursor_history:
-                self.pinch_anchor = self.cursor_history[0]
+                self.pinch_anchor = self.cursor_history[0][1:]
                 self.mouse.move(*self.pinch_anchor)
             else:
                 self.pinch_anchor = tuple(self.mouse.position())
@@ -416,7 +426,7 @@ class PointerController:
         low = (1.0 - region) / 2.0
         return min(max((value - low) / region, 0.0), 1.0)
 
-    def _move(self, hand, gesture: str):
+    def _move(self, hand, gesture: str, now: float):
         # Move only in MOVE mode, or while pinching / dragging. While pinching
         # (before the drag starts) the cursor stays frozen so the click lands
         # where you aimed.
@@ -452,6 +462,7 @@ class PointerController:
         self.mouse.move(safe_x, safe_y)
 
         if not self.dragging:
-            self.cursor_history.append((safe_x, safe_y))
+            self.cursor_history.append((now, safe_x, safe_y))
+            self._prune_history(now)
 
         return (safe_x, safe_y), tip
