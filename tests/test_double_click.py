@@ -1,9 +1,11 @@
 """Double click: two quick left pinches within the configurable window (2b).
 
 The first click is delivered immediately (a single click must never wait for
-the window). When a second short pinch ends inside the window, its click is
-re-locked to the first click's position, so Windows pairs the two clicks into
-one double click at that locked point instead of two clicks at two places.
+the window). When a second short pinch ends inside the window and lands within
+double_click_snap_px of the first click, its click is snapped onto the first
+click's position, so Windows pairs the two clicks into one double click despite
+hand tremor. A second pinch aimed at a different target is never redirected
+(see test_audit_fixes.py for that rule).
 """
 
 import sys
@@ -35,23 +37,24 @@ def click_positions(rig):
 
 
 def test_two_quick_pinches_give_one_double_click_at_the_locked_position():
-    rig = Rig()
+    rig = Rig(release_glide_seconds=0.0)
     rig.aim(tip=AIM_A, frames=6)
     quick_pinch(rig, AIM_A)
     assert click_positions(rig) == [POS_A]                 # first click is immediate
 
-    # Move to a different spot, but stay inside the 0.4 s window: 8 + 3 frames.
-    rig.aim(tip=AIM_B, frames=8)
-    quick_pinch(rig, AIM_B)
+    # Tremor: the second pinch is a few pixels away, still inside the 0.4 s window.
+    near = (AIM_A[0] + 0.004, AIM_A[1])                    # about 8 px
+    rig.aim(tip=near, frames=8)
+    quick_pinch(rig, near)
 
     positions = click_positions(rig)
     assert len(positions) == 2                             # one pair, not one per pinch
     assert positions[0] == POS_A
-    assert positions[1] == POS_A                           # re-locked, not POS_B
+    assert positions[1] == POS_A                           # snapped onto the first click
 
 
 def test_a_second_pinch_after_the_window_clicks_where_it_happened():
-    rig = Rig()
+    rig = Rig(release_glide_seconds=0.0)
     rig.aim(tip=AIM_A, frames=6)
     quick_pinch(rig, AIM_A)
 
@@ -62,7 +65,7 @@ def test_a_second_pinch_after_the_window_clicks_where_it_happened():
 
 
 def test_the_window_is_configurable_and_zero_disables_pairing():
-    rig = Rig(double_click_window=0.0)
+    rig = Rig(release_glide_seconds=0.0, double_click_window=0.0)
     rig.aim(tip=AIM_A, frames=6)
     quick_pinch(rig, AIM_A)
     rig.aim(tip=AIM_B, frames=8)
@@ -71,7 +74,7 @@ def test_the_window_is_configurable_and_zero_disables_pairing():
 
 
 def test_a_drag_breaks_the_pair():
-    rig = Rig(double_click_window=2.0)                     # generous on purpose
+    rig = Rig(release_glide_seconds=0.0, double_click_window=2.0)                     # generous on purpose
     rig.aim(tip=AIM_A, frames=6)
     quick_pinch(rig, AIM_A)                                # candidate click at A
 
@@ -87,7 +90,7 @@ def test_a_drag_breaks_the_pair():
 
 
 def test_a_third_quick_pinch_starts_a_new_pair():
-    rig = Rig()
+    rig = Rig(release_glide_seconds=0.0)
     rig.aim(tip=AIM_A, frames=6)
     quick_pinch(rig, AIM_A)
     quick_pinch(rig, AIM_A)                                # double click (pair)

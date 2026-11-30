@@ -10,7 +10,11 @@ The click / drag / scroll behaviour is the one from the original main.py:
   * the cursor freezes at where you aimed about 200 ms ago while pinching
     (a time window, so the lookback is identical at 15 and 60 fps);
   * a short pinch is one click, a pinch held for hold_threshold seconds drags;
-  * a thumb-middle pinch is one right click, released with its own hysteresis;
+  * a thumb-middle pinch is one right click, released with its own hysteresis.
+    Like a mouse, the cursor does not move while it is pressed: it parks where
+    you aimed about 200 ms before the pinch, the click is sent there when the
+    pinch opens, and the cursor then stays put for right_click_settle seconds
+    (the opening fingers disturb the tracked fingertip too);
   * a closed fist is never a pinch, unless the fingertips are so close that it
     is really a pinch wearing a fist's silhouette (fist_override_ratio);
   * two-finger "scroll mode" scrolls joystick-style and never leaves a button held.
@@ -46,13 +50,40 @@ class PointerConfig:
     fist_override_ratio: float = 0.0
     right_pinch_threshold: float = 0.28  # start thumb-middle pinch
     right_release_threshold: float = 0.40  # end it (hysteresis, one click)
+    # A thumb-middle contact held longer than this is not a click: the cursor
+    # is released again and the pinch fires nothing when it opens. It bounds
+    # how long the cursor can stay parked if the fingers just rest together.
+    right_pinch_timeout: float = 1.0
+    # The cursor stays where the right click landed for this long (0 = off),
+    # so the fingers opening cannot drag it away as the menu appears.
+    right_click_settle: float = 0.20
+    # How far back the right click looks for "where you aimed" (0 = use the
+    # cursor position at the moment the pinch is accepted). Separate from the
+    # left click's window because the right pinch uses the middle finger.
+    right_anchor_seconds: float = 0.20
     double_click_window: float = 0.40   # s: pair two short pinches into a double click
-    scroll_speed: int = 200             # wheel units per scroll tick
+    # A second pinch inside the window is snapped onto the first click only when
+    # it landed within this many screen pixels of it (so hand tremor still makes
+    # a double click); farther away it clicks where it was aimed. 0 = exact only.
+    double_click_snap_px: float = 30.0
+    # After a click, drag drop, right-click hold, scroll or tracking loss the
+    # cursor was not following the fingertip. Instead of jumping to it, the gap
+    # is faded out over this many seconds (0 = jump at once, as before).
+    release_glide_seconds: float = 0.20
+    scroll_speed: int = 200             # wheel units per vertical scroll tick
+    hscroll_speed: int = 240            # wheel units per horizontal scroll tick
     scroll_ticks_per_sec: float = 6.0   # ticks/s at scroll_amount 1.0
+    # One delayed frame must not turn into a burst of scrolling: the time used
+    # to accumulate scroll ticks is capped at this many seconds.
+    scroll_max_dt: float = 0.10
+    # Consecutive frames a pinch must be seen before it counts (1 = as before).
+    pinch_confirm_frames: int = 1
     smoothing_alpha: float = 0.8        # max weight of the newest sample
     active_region: float = 1.0          # centred fraction of frame -> screen
     pinch_anchor_seconds: float = 0.20  # click lands where you aimed this long ago
-    min_hand_score: float = 0.6         # below this the hand is ignored
+    # MediaPipe's handedness (left/right) confidence, NOT landmark quality, so
+    # it is off by default; landmark validity is checked separately.
+    min_hand_score: float = 0.0
     lost_grace: float = 0.20            # s a missing hand keeps its state
 
     def __post_init__(self):
@@ -71,8 +102,22 @@ class PointerConfig:
             raise ValueError(
                 "need 0 < right_pinch_threshold < right_release_threshold"
             )
+        if not (math.isfinite(self.right_pinch_timeout) and self.right_pinch_timeout > 0):
+            raise ValueError("right_pinch_timeout must be finite and positive")
+        if not (math.isfinite(self.right_click_settle) and self.right_click_settle >= 0):
+            raise ValueError("right_click_settle must be finite and >= 0")
+        if not (math.isfinite(self.right_anchor_seconds) and self.right_anchor_seconds >= 0):
+            raise ValueError("right_anchor_seconds must be finite and >= 0")
         if not (math.isfinite(self.double_click_window) and self.double_click_window >= 0):
             raise ValueError("double_click_window must be finite and >= 0")
+        if not (math.isfinite(self.double_click_snap_px) and self.double_click_snap_px >= 0):
+            raise ValueError("double_click_snap_px must be finite and >= 0")
+        if not (math.isfinite(self.release_glide_seconds) and self.release_glide_seconds >= 0):
+            raise ValueError("release_glide_seconds must be finite and >= 0")
+        if not (math.isfinite(self.scroll_max_dt) and self.scroll_max_dt > 0):
+            raise ValueError("scroll_max_dt must be finite and positive")
+        if not (isinstance(self.pinch_confirm_frames, int) and self.pinch_confirm_frames >= 1):
+            raise ValueError("pinch_confirm_frames must be an integer >= 1")
         if not (math.isfinite(self.hold_threshold) and self.hold_threshold > 0):
             raise ValueError("hold_threshold must be positive")
         if not 0.0 < self.active_region <= 1.0:
@@ -85,7 +130,7 @@ class PointerConfig:
             raise ValueError("min_hand_score must be in [0, 1]")
         if self.lost_grace < 0:
             raise ValueError("lost_grace cannot be negative")
-        if self.scroll_ticks_per_sec <= 0 or self.scroll_speed == 0:
+        if self.scroll_ticks_per_sec <= 0 or self.scroll_speed == 0 or self.hscroll_speed == 0:
             raise ValueError("scroll settings must be non-zero")
 
 
@@ -98,6 +143,10 @@ class FrameStatus:
     tip: tuple[float, float] | None = None
     scroll_direction: str = "NONE"
     tracking_lost: bool = False   # True once, when the grace period ends
+
+
+def cfg_glide(cfg) -> bool:
+    return cfg.release_glide_seconds > 0
 
 
 def pinch_ratio(hand, frame_w: int, frame_h: int) -> float:
@@ -148,6 +197,8 @@ class PointerController:
         self.last_pinch_ratio: float | None = None
         self.last_right_ratio: float | None = None
         self.min_pinch_ratio: float | None = None
+        self._resume_pending = False   # True: next cursor move starts from the real cursor
+        self.release_pending = False   # True: Windows refused a button release, still retrying
         self._reset_pointer_state()
 
     # ------------------------------------------------------------------
@@ -163,6 +214,14 @@ class PointerController:
         self.pinch_start = 0.0
         self.pinch_anchor = None      # cursor position frozen at pinch start
         self.drag_offset = None       # keeps the cursor from jumping on drag start
+        self.right_anchor = None      # cursor position parked for a right pinch
+        self.right_pinch_start = 0.0
+        self._right_abandoned = False  # held past right_pinch_timeout: no click
+        self._cursor_hold_until = 0.0  # cursor stays put until this time
+        self._pinch_seen = 0           # consecutive frames the left pinch was seen
+        self._right_seen = 0           # same for the right pinch
+        self._glide = None             # (dx, dy) gap between cursor and fingertip map
+        self._glide_t0 = 0.0
         # (timestamp, screen_x, screen_y) for the last pinch_anchor_seconds.
         self.cursor_history = deque()
         self._scroll_acc = 0.0
@@ -170,16 +229,46 @@ class PointerController:
 
     def release_all(self) -> None:
         """Never leave the mouse button held; forget any pinch in progress."""
-        if self.dragging:
-            self.mouse.up()
+        if self.dragging or self.release_pending:
+            self._release_button()
         self._reset_pointer_state()
+        self._resume_pending = True   # the cursor resumes from where it stands
+
+    def _release_button(self, attempts: int = 3) -> bool:
+        """Release the left button, remembering it if Windows refuses.
+
+        mouse.up() returning False means the release was not inserted; the
+        button may still be held, so release_pending stays set and the release
+        is retried every frame (see _retry_release) instead of being forgotten.
+        Backends whose up() returns None are taken to have succeeded.
+        """
+        for _ in range(max(1, attempts)):
+            if self.mouse.up() is not False:
+                self.release_pending = False
+                return True
+        self.release_pending = True
+        return False
+
+    def _retry_release(self) -> None:
+        if self.release_pending:
+            self._release_button(attempts=1)
 
     def _prune_history(self, now: float) -> None:
         """Drop samples older than the anchor window (bounds memory and makes
         the anchor a fixed lookback in seconds, not in frames)."""
-        cutoff = now - self.cfg.pinch_anchor_seconds
+        cutoff = now - max(self.cfg.pinch_anchor_seconds, self.cfg.right_anchor_seconds)
         while self.cursor_history and self.cursor_history[0][0] < cutoff:
             self.cursor_history.popleft()
+
+    def _lookback(self, now: float, seconds: float):
+        """Oldest remembered cursor position that is at most `seconds` old,
+        or None. Each gesture reads its own window from the shared history."""
+        self._prune_history(now)
+        cutoff = now - seconds
+        for stamp, x, y in self.cursor_history:
+            if stamp >= cutoff:
+                return (x, y)
+        return None
 
     def pause(self) -> None:
         self.release_all()
@@ -204,8 +293,14 @@ class PointerController:
 
     def no_hand(self, now: float) -> FrameStatus:
         """Call every frame the hand is missing (or not trusted)."""
+        self._retry_release()
         if self.paused:
             return FrameStatus("PAUSED")
+
+        # Scroll progress and its direction must not survive a gap: the hand
+        # may come back somewhere else.
+        self._scroll_acc = 0.0
+        self._last_scroll_dir = "NONE"
 
         if self._lost_since is None:
             self._lost_since = now
@@ -230,8 +325,14 @@ class PointerController:
         result  -- GestureResult from GestureRecognizer.process(hand)
         is_fist -- zero-argument callable (evaluated only when needed)
         """
+        self._retry_release()
         if self.paused:
             return FrameStatus("PAUSED")
+
+        # The hand is back after a gap (short ones are only "HOLD"): it may
+        # have returned somewhere else, so the cursor must not jump to it.
+        if self._lost_since is not None:
+            self._resume_pending = True
 
         self._lost_since = None
         self._lost_confirmed = False
@@ -246,7 +347,7 @@ class PointerController:
             self._scroll_acc = 0.0
             self._last_scroll_dir = "NONE"
             self._pinch(hand, is_fist, frame_w, frame_h, now)
-            self._right_pinch(hand, is_fist, frame_w, frame_h)
+            self._right_pinch(hand, is_fist, frame_w, frame_h, now)
 
         if self.dragging:
             label = "DRAGGING"
@@ -270,6 +371,17 @@ class PointerController:
         self.dragging = False
         self.pinching = False
         self.right_pinching = False
+        self.right_anchor = None
+        self._right_abandoned = False
+        self._cursor_hold_until = 0.0
+        self._pinch_seen = 0
+        self._right_seen = 0
+        self._resume_pending = True
+        # Pinch handlers do not run in scroll mode, so a pinch that stays closed
+        # across it would start from nothing when pointing resumes. Both pinches
+        # must be seen open before they can count again.
+        self._await_neutral = True
+        self._right_await_neutral = True
         self._last_click_at = None          # scrolling ends a double-click pair
         self._last_click_pos = None
         self.pinch_anchor = None
@@ -286,6 +398,7 @@ class PointerController:
                 self._scroll_acc = 0.0
 
             # Joystick-style: further from centre = faster, independent of FPS.
+            dt = min(dt, self.cfg.scroll_max_dt)
             self._scroll_acc += self.cfg.scroll_ticks_per_sec * result.scroll_amount * dt
             ticks = int(self._scroll_acc)
 
@@ -297,7 +410,9 @@ class PointerController:
                 elif direction == "DOWN":
                     self.mouse.scroll(-self.cfg.scroll_speed * ticks)
                 elif direction in ("LEFT", "RIGHT"):
-                    self.mouse.hscroll(direction, ticks)
+                    self.mouse.hscroll(
+                        direction, ticks, units_per_tick=self.cfg.hscroll_speed
+                    )
 
         self._last_scroll_dir = direction
         return direction
@@ -317,15 +432,33 @@ class PointerController:
         if self._await_neutral and distance > cfg.release_threshold:
             self._await_neutral = False
 
-        if (
+        can_start = (
             not self.pinching
             and not self._await_neutral
+            # Never press again while the last release is unconfirmed.
+            and not self.release_pending
+            # One owner at a time: a right pinch in progress keeps the hand.
+            and not self.right_pinching
             and distance < cfg.pinch_threshold
             # A very tight thumb-index contact is a pinch even when the other
             # fingers are curled enough for the fist classifier: a fist's
             # fingertips are not this close to each other.
             and (distance < cfg.fist_override_ratio or not is_fist())
+        )
+        self._pinch_seen = self._pinch_seen + 1 if can_start else 0
+
+        # A left pinch that lost to a right pinch in progress must open before
+        # it can start, or it would take over the moment the right one ends.
+        if (
+            self.right_pinching
+            and not self.pinching
+            and not self._await_neutral
+            and distance < cfg.pinch_threshold
         ):
+            self._await_neutral = True
+
+        if can_start and self._pinch_seen >= cfg.pinch_confirm_frames:
+            self._pinch_seen = 0
             self.pinching = True
             self.dragging = False
             self.drag_offset = None
@@ -333,16 +466,17 @@ class PointerController:
 
             # Freeze the cursor where you were aiming about 200 ms ago,
             # before the fingers started closing.
-            self._prune_history(now)
-            if self.cursor_history:
-                self.pinch_anchor = self.cursor_history[0][1:]
+            anchor = self._lookback(now, cfg.pinch_anchor_seconds)
+            if anchor is not None:
+                self.pinch_anchor = anchor
                 self.mouse.move(*self.pinch_anchor)
             else:
                 self.pinch_anchor = tuple(self.mouse.position())
 
         elif self.pinching and distance > cfg.release_threshold:
             if self.dragging:
-                self.mouse.up()      # a held pinch was a drag
+                self._release_button()   # a held pinch was a drag
+                self._resume_pending = True
             else:
                 self._click(now)     # a short pinch is one click (or a double)
 
@@ -354,7 +488,13 @@ class PointerController:
         # Hold-to-drag.
         if self.pinching and not self.dragging:
             if now - self.pinch_start >= cfg.hold_threshold:
-                self.mouse.down()
+                if self.mouse.down() is False:
+                    # Windows refused the press: this is not a drag and no
+                    # button is held. The fingers must open before a new pinch.
+                    self.pinching = False
+                    self.pinch_anchor = None
+                    self._await_neutral = True
+                    return
                 self.dragging = True
                 self.drag_offset = None
                 # A drag is not a click: it must not pair with the next pinch.
@@ -365,29 +505,33 @@ class PointerController:
         """Deliver a short-pinch click, pairing two quick pinches into a double.
 
         The first click is never delayed: a single click must stay immediate.
-        The second click inside double_click_window is moved back to the first
-        click's locked position, so Windows sees two clicks at the same point
-        and reports one double click instead of two clicks at two places.
+        A second click inside double_click_window that lands within
+        double_click_snap_px of the first is moved onto the first click's
+        position, so Windows sees two clicks at the same point and reports one
+        double click despite hand tremor. A second click aimed anywhere else is
+        a new click where the user aimed; it is never redirected.
         """
         cfg = self.cfg
-        if (
-            cfg.double_click_window > 0
-            and self._last_click_at is not None
-            and now - self._last_click_at <= cfg.double_click_window
-        ):
-            pos = self._last_click_pos
-            self._last_click_at = None
-            self._last_click_pos = None
-            if tuple(self.mouse.position()) != tuple(pos):
-                self.mouse.move(*pos)
-            self.mouse.click()
-            return
-
         pos = (
             tuple(self.pinch_anchor)
             if self.pinch_anchor is not None
             else tuple(self.mouse.position())
         )
+        if (
+            cfg.double_click_window > 0
+            and self._last_click_at is not None
+            and now - self._last_click_at <= cfg.double_click_window
+            and self._last_click_pos is not None
+            and math.dist(pos, self._last_click_pos) <= cfg.double_click_snap_px
+        ):
+            first = self._last_click_pos
+            self._last_click_at = None
+            self._last_click_pos = None
+            if tuple(self.mouse.position()) != tuple(first):
+                self.mouse.move(*first)
+            self.mouse.click()
+            return
+
         self.mouse.click()
         self._last_click_at = now
         self._last_click_pos = pos
@@ -396,7 +540,31 @@ class PointerController:
     # Right click: thumb-middle pinch
     # ------------------------------------------------------------------
 
-    def _right_pinch(self, hand, is_fist, frame_w: int, frame_h: int) -> None:
+    def _park_cursor(self, now: float):
+        """Park the cursor where you were aiming ~pinch_anchor_seconds ago.
+
+        Pressing the fingers together moves the tracked fingertip, so "where
+        the cursor is now" is already off target. The oldest sample inside the
+        right_anchor_seconds window is the position from before the fingers
+        started to close; the cursor is moved back there and held (with a
+        window of 0 it is held where it already is). Returns that position.
+        """
+        if self.cfg.right_anchor_seconds > 0:
+            anchor = self._lookback(now, self.cfg.right_anchor_seconds)
+            if anchor is not None:
+                self.mouse.move(*anchor)
+                return anchor
+        return tuple(self.mouse.position())
+
+    def _cursor_held(self, now: float) -> bool:
+        """True while the cursor must not follow the fingertip because of a
+        right click: parked during the pinch, or settling right after it."""
+        return (
+            (self.right_pinching and self.right_anchor is not None)
+            or now < self._cursor_hold_until
+        )
+
+    def _right_pinch(self, hand, is_fist, frame_w: int, frame_h: int, now: float) -> None:
         """One right click when the thumb-middle pinch opens.
 
         It is a separate gesture, so it is ignored while the left button is
@@ -404,6 +572,10 @@ class PointerController:
         firing a right click in those states would cancel the action the user
         is already performing. Hysteresis: start below 0.28, release above
         0.40, so a finger hovering around the threshold cannot chatter.
+
+        Windows opens the context menu when the right button is released, at
+        the cursor position of that moment, so the position is what matters:
+        the cursor is parked when the pinch starts and the click is sent there.
         """
         cfg = self.cfg
         distance = right_pinch_ratio(hand, frame_w, frame_h)
@@ -414,20 +586,52 @@ class PointerController:
         if self._right_await_neutral and distance > cfg.right_release_threshold:
             self._right_await_neutral = False
 
-        busy = self.pinching or self.dragging or self._await_neutral
+        owner_busy = self.pinching or self.dragging
+        busy = owner_busy or self._await_neutral
+
+        # A right pinch that lost to the left one (or to a drag) must open
+        # before it can start, or it would fire the moment the left one ends.
+        if (
+            not self.right_pinching
+            and not self._right_await_neutral
+            and owner_busy
+            and distance < cfg.right_pinch_threshold
+        ):
+            self._right_await_neutral = True
 
         if not self.right_pinching:
-            if (
+            can_start = (
                 not busy
                 and not self._right_await_neutral
+                # A left pinch being confirmed keeps priority on a tie.
+                and self._pinch_seen == 0
                 and distance < cfg.right_pinch_threshold
                 and not is_fist()
-            ):
+            )
+            self._right_seen = self._right_seen + 1 if can_start else 0
+            if can_start and self._right_seen >= cfg.pinch_confirm_frames:
+                self._right_seen = 0
                 self.right_pinching = True
+                self._right_abandoned = False
+                self.right_pinch_start = now
+                self.right_anchor = self._park_cursor(now)
         elif distance > cfg.right_release_threshold:
             self.right_pinching = False
-            if not busy and not is_fist():
-                self.mouse.right_click()
+            self.right_anchor = None
+            abandoned, self._right_abandoned = self._right_abandoned, False
+            if not owner_busy and not abandoned and not is_fist():
+                self.mouse.right_click()          # the cursor is still parked here
+                self._cursor_hold_until = now + cfg.right_click_settle
+                # A right click between two left clicks ends the pending pair.
+                self._last_click_at = None
+                self._last_click_pos = None
+        elif (
+            not self._right_abandoned
+            and now - self.right_pinch_start > cfg.right_pinch_timeout
+        ):
+            # Fingers resting together, not a click: give the cursor back.
+            self._right_abandoned = True
+            self.right_anchor = None
 
     # ------------------------------------------------------------------
     # Cursor movement
@@ -447,12 +651,20 @@ class PointerController:
         # where you aimed.
         if not (gesture == "MOVE" or self.pinching or self.dragging):
             self.engine.reset()
+            self._resume_pending = True
             return None, None
 
         raw_x, raw_y = hand.index_tip_normalized()
         tip = (self._active(raw_x), self._active(raw_y))
 
         if self.pinching and not self.dragging:
+            self._resume_pending = True
+            return None, tip
+
+        # A right pinch parks the cursor, and it stays put briefly after the
+        # click, so the click lands where you aimed.
+        if not self.dragging and self._cursor_held(now):
+            self._resume_pending = True
             return None, tip
 
         target_x, target_y = self.engine.smooth_map(
@@ -469,6 +681,23 @@ class PointerController:
                 )
             target_x += self.drag_offset[0]
             target_y += self.drag_offset[1]
+
+        # Resuming after the cursor stood still: start from where it really is
+        # and fade the gap to the fingertip out, instead of jumping to it.
+        if self._resume_pending:
+            self._resume_pending = False
+            if cfg_glide(self.cfg) and not self.dragging:
+                here = self.mouse.position()
+                self._glide = (here[0] - target_x, here[1] - target_y)
+                self._glide_t0 = now
+        if self._glide is not None:
+            span = self.cfg.release_glide_seconds
+            fade = 1.0 - (now - self._glide_t0) / span if span > 0 else 0.0
+            if fade <= 0.0 or self.dragging:
+                self._glide = None
+            else:
+                target_x = int(round(target_x + self._glide[0] * fade))
+                target_y = int(round(target_y + self._glide[1] * fade))
 
         # Keep the cursor away from the extreme screen corners.
         safe_x = max(1, min(target_x, self.screen_w - 2))

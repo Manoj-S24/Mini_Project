@@ -24,12 +24,16 @@ from camera import Camera
 from cursor_filter import load_engine
 from diagnostics import DiagnosticsState, draw_overlay
 from gesture_recognizer import GestureRecognizer
-from hand_tracker import HandTracker, select_hand
+from hand_tracker import HandTracker, hand_is_plausible, select_hand
 from pointer_controller import PointerConfig, PointerController
+from trace_log import FrameTrace, TracingMouse
 from win_input import Hotkeys, create_mouse, foreground_is_elevated
 
 WINDOW_TITLE = "Universal Gesture Pointer"
 ELEVATED_TARGET_WARNING = "Target window is elevated: run as Administrator"
+INPUT_REJECTED_WARNING = "Windows rejected mouse input (elevated window or locked desktop?)"
+BUTTON_STUCK_WARNING = "Mouse button release was rejected: retrying"
+INPUT_REJECTED_SHOWN_FOR = 3.0   # seconds the overlay keeps that warning
 
 # One Euro filter tuning (see cursor_filter.py). Measured on the project's C
 # engine at 30 fps: beta 8 -> 44 ms lag when pointing slowly; beta 15 -> 28 ms
@@ -45,11 +49,26 @@ def draw_text(frame, text, origin, scale, color):
 
 
 def usable_hand(hands, min_score):
-    """Most confident hand, or None if it is not trustworthy enough."""
+    """Most confident hand, or None if its landmarks cannot be trusted.
+
+    Landmark validity is always checked. min_score is an optional extra gate on
+    MediaPipe's handedness (left/right) confidence; 0 turns it off, because an
+    unsure left/right label says nothing about how good the landmarks are.
+    """
     hand = select_hand(hands)
-    if hand is None or hand.score < min_score:
+    if hand is None or not hand_is_plausible(hand):
+        return None
+    if min_score > 0 and hand.score < min_score:
         return None
     return hand
+
+
+def rebase_scroll(recognizer) -> None:
+    """A frame without a hand: the hand may return elsewhere, so the scroll
+    centre is forgotten (recognizers without the method are left alone)."""
+    rebase = getattr(recognizer, "rebase_scroll", None)
+    if rebase is not None:
+        rebase()
 
 
 def cv2_show(frame):
@@ -97,8 +116,11 @@ def open_camera(index=None):
 
 def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
              clock=time.perf_counter, sleep=time.sleep, max_frames=None,
-             diagnostics=None, elevation_check=None) -> None:
-    """The real-time loop. All collaborators are injected so it can be tested."""
+             diagnostics=None, elevation_check=None, trace=None) -> None:
+    """The real-time loop. All collaborators are injected so it can be tested.
+
+    trace -- optional FrameTrace; gets one row per processed frame.
+    """
     frame_size = (0, 0)
     fps = 0.0
     previous = clock()
@@ -106,6 +128,8 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
     diag = diagnostics if diagnostics is not None else DiagnosticsState()
     diag.engine = getattr(getattr(controller, "engine", None), "name", "python")
     elevation_checked_at = None
+    rejected_seen = 0
+    rejected_until = 0.0
 
     while max_frames is None or iterations < max_frames:
         iterations += 1
@@ -128,6 +152,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         # keep the window and hotkeys alive and let the grace timer run.
         if not success or frame is None:
             status = controller.no_hand(now)
+            rebase_scroll(recognizer)
             if status.tracking_lost:
                 recognizer.reset()
             if apply_ui_action(show(None), diag):
@@ -144,13 +169,15 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         previous = now
         fps = 1.0 / dt if fps == 0.0 else 0.9 * fps + 0.1 * (1.0 / dt)
 
-        hands = tracker.process(frame)
+        # Malformed hands are dropped before anything draws or reads them.
+        hands = [h for h in tracker.process(frame) if hand_is_plausible(h)]
         tracker.draw(frame, hands)
         hand = usable_hand(hands, controller.cfg.min_hand_score)
 
         fist = False
         if hand is None:
             status = controller.no_hand(now)
+            rebase_scroll(recognizer)
             if status.tracking_lost:
                 recognizer.reset()
             diag.raw_gesture = "NONE"
@@ -177,6 +204,9 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         diag.paused = controller.paused
         diag.latency.add((clock() - captured_at) * 1000.0)
 
+        if trace is not None:
+            trace.record(now, hand, status, diag, controller)
+
         # UIPI check: probing the foreground process token is cheap but not
         # free, and the target changes slowly, so poll it twice a second.
         if elevation_check is not None and (
@@ -184,6 +214,17 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         ):
             diag.warning = ELEVATED_TARGET_WARNING if elevation_check() else None
             elevation_checked_at = now
+
+        # Input Windows refused (SendInput backend counts it): keep it visible.
+        rejected = getattr(getattr(controller, "mouse", None), "failures", 0)
+        if isinstance(rejected, int) and rejected > rejected_seen:
+            rejected_seen = rejected
+            rejected_until = now + INPUT_REJECTED_SHOWN_FOR
+        if now < rejected_until and diag.warning is None:
+            diag.warning = INPUT_REJECTED_WARNING
+
+        if getattr(controller, "release_pending", False):
+            diag.warning = BUTTON_STUCK_WARNING
 
         color = (0, 0, 255) if status.label in ("NO HAND", "PAUSED") else (0, 255, 0)
         draw_text(frame, f"Gesture: {status.label}", (20, 100), 0.8, color)
@@ -227,6 +268,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--fist-override", type=float, default=PointerConfig.fist_override_ratio,
         help="ratios tighter than this click even if the hand looks like a fist (default: %(default)s = disabled)",
     )
+    parser.add_argument(
+        "--pinch-confirm-frames", type=int, default=PointerConfig.pinch_confirm_frames,
+        help="consecutive frames a pinch must be seen before it counts "
+             "(default: %(default)s; 2-3 rejects one-frame glitches but adds ~33 ms per frame at 30 fps)",
+    )
+    parser.add_argument(
+        "--min-hand-score", type=float, default=PointerConfig.min_hand_score,
+        help="ignore hands whose left/right confidence is below this (default: %(default)s = off; "
+             "the old behaviour was 0.6)",
+    )
+    parser.add_argument(
+        "--trace", metavar="FILE", default=None,
+        help="write every frame's gesture state and every mouse event to this CSV file "
+             "(to find out why a click did not work)",
+    )
     return parser
 
 
@@ -237,6 +293,8 @@ def config_from_args(args) -> PointerConfig:
         release_threshold=args.release_threshold,
         hold_threshold=args.hold_threshold,
         fist_override_ratio=args.fist_override,
+        min_hand_score=args.min_hand_score,
+        pinch_confirm_frames=args.pinch_confirm_frames,
     )
 
 
@@ -260,6 +318,16 @@ def main(argv=None) -> int:
     screen = mouse.size()
     print(f"Screen resolution: {screen[0]}x{screen[1]}")
 
+    trace = None
+    if args.trace:
+        mouse = TracingMouse(mouse)           # forwards every call unchanged
+        try:
+            trace = FrameTrace(args.trace, mouse)
+        except OSError as error:
+            print(f"Cannot write the trace file: {error}")
+            return 2
+        print(f"Trace: writing every frame to {args.trace}")
+
     camera = tracker = controller = None
     exit_code = 0
 
@@ -281,7 +349,7 @@ def main(argv=None) -> int:
         )
         run_loop(
             camera, tracker, recognizer, controller, Hotkeys(), cv2_show,
-            elevation_check=foreground_is_elevated,
+            elevation_check=foreground_is_elevated, trace=trace,
         )
 
     except KeyboardInterrupt:
@@ -297,6 +365,8 @@ def main(argv=None) -> int:
         # Always release the mouse button when the application closes.
         if controller is not None:
             controller.release_all()
+        if trace is not None:
+            trace.close()
         if tracker is not None:
             tracker.close()
         if camera is not None:

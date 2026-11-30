@@ -274,6 +274,14 @@ class GestureRecognizer:
             scroll_amount=amount,
         )
 
+    def rebase_scroll(self):
+        """Forget the scroll centre only (the hand may return somewhere else).
+
+        Unlike reset() this keeps the debounced gesture, so a single dropped
+        frame does not cost three frames of re-confirmation.
+        """
+        self._scroll_anchor = None
+
     def reset(self):
         self._scroll_anchor = None
         self._candidate = None

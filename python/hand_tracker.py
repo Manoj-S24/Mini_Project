@@ -18,6 +18,7 @@ default mirrored=False, which swaps MediaPipe's labels to the true hand.
 from __future__ import annotations
 
 import math
+import numbers
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +75,31 @@ class Hand:
         """Index fingertip (landmark 8) as normalized (x, y) in [0, 1]."""
         x, y, _ = self.landmarks[INDEX_FINGER_TIP]
         return (x, y)
+
+
+def hand_is_plausible(hand: Hand) -> bool:
+    """True when the landmarks can be used for mouse actions.
+
+    This is a check on the data itself (21 landmarks of exactly three finite
+    numbers each, a knuckle width that is not zero), not on MediaPipe's handedness confidence,
+    which only says how sure it is about "left" versus "right".
+    """
+    landmarks = hand.landmarks
+    if len(landmarks) != 21:
+        return False
+    for point in landmarks:
+        # Exactly (x, y, z), all real finite numbers: the recognizer reads z too.
+        if len(point) != 3:
+            return False
+        for value in point:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, numbers.Real)
+                or not math.isfinite(value)
+            ):
+                return False
+    # Landmarks 5 and 17 (index and pinky knuckles) scale every pinch ratio.
+    return math.dist(landmarks[5][:2], landmarks[17][:2]) > 1e-6
 
 
 def select_hand(hands: list[Hand]) -> Hand | None:
@@ -320,6 +346,8 @@ class HandTracker:
         height, width = frame_bgr.shape[:2]
 
         for hand in hands:
+            if not hand_is_plausible(hand):
+                continue        # malformed data is skipped, never drawn
             points = [hand.px(i, width, height) for i in range(len(hand.landmarks))]
 
             for start, end in HAND_CONNECTIONS:

@@ -18,6 +18,7 @@ SCREEN = (1920, 1080)
 class FakeMouse:
     def __init__(self):
         self.events = []
+        self.hscroll_units = []     # units_per_tick the controller asked for
         self._pos = (500, 500)
 
     def move(self, x, y):
@@ -39,8 +40,9 @@ class FakeMouse:
     def scroll(self, units):
         self.events.append(("scroll", units))
 
-    def hscroll(self, direction, ticks):
+    def hscroll(self, direction, ticks, units_per_tick=None):
         self.events.append(("hscroll", direction, ticks))
+        self.hscroll_units.append(units_per_tick)
 
     def position(self):
         return self._pos

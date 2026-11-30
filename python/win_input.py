@@ -230,6 +230,22 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", ctypes.c_ulong), ("u", _INPUTUNION)]
 
 
+_UP_NAMES = {}   # filled once the MOUSEEVENTF_* constants exist (below)
+
+
+def _hscroll_delta(direction, ticks, notches_per_tick, units_per_tick):
+    """Signed wheel units for a horizontal scroll, or None for no direction."""
+    per_tick = WHEEL_DELTA * notches_per_tick if units_per_tick is None else int(units_per_tick)
+    if direction == "RIGHT":
+        return per_tick * ticks
+    if direction == "LEFT":
+        return -per_tick * ticks
+    return None
+
+
+_UP_NAMES.update({MOUSEEVENTF_LEFTUP: "left", MOUSEEVENTF_RIGHTUP: "right"})
+
+
 class SendInputMouse:
     """Mouse output through user32!SendInput, in virtual-desktop coordinates.
 
@@ -270,6 +286,15 @@ class SendInputMouse:
         if self._vw <= 1 or self._vh <= 1:
             raise ValueError("invalid virtual desktop metrics")
 
+        # SendInput returns how many events Windows inserted. Anything less than
+        # what was asked for is counted here (UIPI and a locked desktop reject
+        # input without raising), and the main loop shows it in the overlay.
+        self.failures = 0
+        self.last_error = 0
+        # Release events Windows refused: the button may still be held, so they
+        # are remembered and retried (flag -> name, see buttons_held()).
+        self._stuck: dict[int, str] = {}
+
     def size(self) -> tuple[int, int]:
         return (self._vw, self._vh)
 
@@ -284,44 +309,95 @@ class SendInputMouse:
         value = max(0, min(int(value), extent - 1))
         return int(round(value * 65535 / (extent - 1)))
 
+    def _send_many(self, specs) -> int:
+        """Insert several mouse events in one ordered SendInput call.
+
+        specs: (flags, dx, dy, data) tuples. Returns the number inserted and
+        counts a shortfall in self.failures.
+        """
+        count = len(specs)
+        events = (INPUT * count)()
+        for i, (flags, dx, dy, data) in enumerate(specs):
+            events[i].type = INPUT_MOUSE
+            events[i].mi = MOUSEINPUT(
+                int(dx), int(dy), int(data) & 0xFFFFFFFF, int(flags), 0, None
+            )
+        inserted = int(self._user32.SendInput(count, events, ctypes.sizeof(INPUT)))
+        if inserted != count:
+            self.failures += 1
+            try:
+                self.last_error = ctypes.get_last_error()
+            except Exception:
+                self.last_error = 0
+        return inserted
+
     def _send(self, flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> int:
-        events = (INPUT * 1)()
-        events[0].type = INPUT_MOUSE
-        events[0].mi = MOUSEINPUT(
-            int(dx), int(dy), int(data) & 0xFFFFFFFF, int(flags), 0, None
-        )
-        return int(self._user32.SendInput(1, events, ctypes.sizeof(INPUT)))
+        return self._send_many([(flags, dx, dy, data)])
 
     def move(self, x: int, y: int) -> None:
+        if self._stuck:
+            self.release_buttons()          # a refused release is retried first
         self._send(
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             self._normalise(x, self._vw),
             self._normalise(y, self._vh),
         )
 
-    def down(self) -> None:
-        self._send(MOUSEEVENTF_LEFTDOWN)
+    def down(self) -> bool:
+        return self._send(MOUSEEVENTF_LEFTDOWN) == 1
 
-    def up(self) -> None:
-        self._send(MOUSEEVENTF_LEFTUP)
+    def up(self) -> bool:
+        if self._send(MOUSEEVENTF_LEFTUP) == 1:
+            self._stuck.pop(MOUSEEVENTF_LEFTUP, None)
+            return True
+        self._stuck[MOUSEEVENTF_LEFTUP] = "left"
+        return False
 
-    def click(self) -> None:
-        self._send(MOUSEEVENTF_LEFTDOWN)
-        self._send(MOUSEEVENTF_LEFTUP)
+    RELEASE_RETRIES = 3
 
-    def right_click(self) -> None:
-        self._send(MOUSEEVENTF_RIGHTDOWN)
-        self._send(MOUSEEVENTF_RIGHTUP)
+    def _press_release(self, down_flag: int, up_flag: int) -> bool:
+        """Press and release in one ordered batch: nothing can slip between.
+
+        If only the press went in, the release is sent on its own (a bounded
+        number of tries) so a button is never left held. A release that still
+        is not accepted is remembered in buttons_held() and retried on the next
+        move. Returns True only when both events were inserted.
+        """
+        inserted = self._send_many([(down_flag, 0, 0, 0), (up_flag, 0, 0, 0)])
+        if inserted == 1:
+            for _ in range(self.RELEASE_RETRIES):
+                if self._send_many([(up_flag, 0, 0, 0)]) == 1:
+                    break
+            else:
+                self._stuck[up_flag] = _UP_NAMES[up_flag]
+        return inserted == 2
+
+    def buttons_held(self) -> set:
+        """Names ("left", "right") whose release Windows has not accepted yet."""
+        return set(self._stuck.values())
+
+    def release_buttons(self) -> bool:
+        """Try once to release every remembered button; True when none is left."""
+        for flag in list(self._stuck):
+            if self._send_many([(flag, 0, 0, 0)]) == 1:
+                del self._stuck[flag]
+        return not self._stuck
+
+    def click(self) -> bool:
+        return self._press_release(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+
+    def right_click(self) -> bool:
+        return self._press_release(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
 
     def scroll(self, units: int) -> None:
         self._send(MOUSEEVENTF_WHEEL, data=int(units))
 
-    def hscroll(self, direction: str, ticks: int = 1, notches_per_tick: int = 2) -> None:
-        if direction == "RIGHT":
-            delta = WHEEL_DELTA * notches_per_tick * ticks
-        elif direction == "LEFT":
-            delta = -WHEEL_DELTA * notches_per_tick * ticks
-        else:
+    def hscroll(self, direction: str, ticks: int = 1, notches_per_tick: int = 2,
+                units_per_tick: int | None = None) -> None:
+        """Horizontal wheel. units_per_tick (wheel units, 120 = one notch)
+        overrides notches_per_tick when given."""
+        delta = _hscroll_delta(direction, ticks, notches_per_tick, units_per_tick)
+        if delta is None:
             return
         self._send(MOUSEEVENTF_HWHEEL, data=delta)
 
@@ -388,16 +464,17 @@ class WindowsMouse:
         self._pg.click(button="right")
 
     def scroll(self, units: int) -> None:
-        """Vertical wheel; positive = up (WHEEL_DELTA = 120 per notch)."""
+        """Vertical wheel; positive = up. `units` are raw Windows wheel units
+        (WHEEL_DELTA = 120 per notch), exactly as SendInputMouse.scroll sends
+        them: pyautogui's Windows _scroll(clicks) passes `clicks` unscaled as
+        mouse_event's dwData, so no conversion is needed or applied here."""
         self._pg.scroll(units)
 
-    def hscroll(self, direction: str, ticks: int = 1, notches_per_tick: int = 2) -> None:
+    def hscroll(self, direction: str, ticks: int = 1, notches_per_tick: int = 2,
+                units_per_tick: int | None = None) -> None:
         """Horizontal wheel event for "LEFT" / "RIGHT"."""
-        if direction == "RIGHT":
-            delta = WHEEL_DELTA * notches_per_tick * ticks
-        elif direction == "LEFT":
-            delta = -WHEEL_DELTA * notches_per_tick * ticks
-        else:
+        delta = _hscroll_delta(direction, ticks, notches_per_tick, units_per_tick)
+        if delta is None:
             return
 
         # mouse_event wants a DWORD: convert the signed delta.
