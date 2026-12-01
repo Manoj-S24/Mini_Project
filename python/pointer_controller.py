@@ -25,7 +25,15 @@ Added safety behaviour (plan sections 11, 12 and 25):
   * after a real tracking loss, or when resuming from pause, no pinch can start
     until the hand has opened once (no ghost click when the hand reappears
     already pinching);
-  * pause(): releases everything and ignores the hand until resumed.
+  * pause(): releases everything and ignores the hand until resumed;
+  * one owner per frame: the pinch that was active when the frame started keeps
+    the hand for the whole frame, so the other pinch cannot acquire on the very
+    frame the owner releases (it must open once and close again first);
+  * a refused button release is never forgotten (release_pending, and the
+    adapter's own buttons_held()): no button is pressed again, by either
+    pinch, until it has been released;
+  * watchdog_check(): another thread can call it to release a held button when
+    the main loop has stopped servicing the controller (a stalled frame).
 
 `mouse` interface: move(x, y), down(), up(), click(), scroll(units),
 hscroll(direction, ticks), position() -> (x, y).
@@ -35,9 +43,45 @@ reset().
 
 from __future__ import annotations
 
+import functools
 import math
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass
+
+
+# Wheel data is a 32-bit value and one notch is 120 units: 100 notches per tick
+# is far beyond any useful setting and keeps the arithmetic in range.
+MAX_WHEEL_UNITS = 12000
+MAX_SCROLL_TICKS_PER_SEC = 1000.0
+
+
+def _serialized(method):
+    """Run a controller entry point under the controller's lock, so the
+    watchdog thread can never interleave with the main loop's mouse calls."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+def _serving(method):
+    """Like _serialized, and note when the controller last did its job: the
+    watchdog measures a stalled loop from that moment."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._last_service = self._clock()
+
+    return wrapper
 
 
 @dataclass(frozen=True)
@@ -54,6 +98,11 @@ class PointerConfig:
     # is released again and the pinch fires nothing when it opens. It bounds
     # how long the cursor can stay parked if the fingers just rest together.
     right_pinch_timeout: float = 1.0
+    # Off (default): the fist test decides only whether a right pinch may START.
+    # A pinch that started cleanly and then opens is a click even if the hand
+    # looks like a fist on that last frame (trace.csv: 5 of 50 real right clicks
+    # were thrown away that way). On: the old behaviour, also test on release.
+    right_release_fist_guard: bool = False
     # The cursor stays where the right click landed for this long (0 = off),
     # so the fingers opening cannot drag it away as the menu appears.
     right_click_settle: float = 0.20
@@ -87,8 +136,12 @@ class PointerConfig:
     lost_grace: float = 0.20            # s a missing hand keeps its state
 
     def __post_init__(self):
-        if not 0.0 < self.pinch_threshold < self.release_threshold:
-            raise ValueError("need 0 < pinch_threshold < release_threshold")
+        if not (
+            math.isfinite(self.pinch_threshold)
+            and math.isfinite(self.release_threshold)
+            and 0.0 < self.pinch_threshold < self.release_threshold
+        ):
+            raise ValueError("need 0 < pinch_threshold < release_threshold (finite)")
         if not (
             math.isfinite(self.fist_override_ratio)
             and 0.0 <= self.fist_override_ratio < self.pinch_threshold
@@ -128,10 +181,29 @@ class PointerConfig:
             raise ValueError("pinch_anchor_seconds must be finite and positive")
         if not 0.0 <= self.min_hand_score <= 1.0:
             raise ValueError("min_hand_score must be in [0, 1]")
-        if self.lost_grace < 0:
-            raise ValueError("lost_grace cannot be negative")
-        if self.scroll_ticks_per_sec <= 0 or self.scroll_speed == 0 or self.hscroll_speed == 0:
-            raise ValueError("scroll settings must be non-zero")
+        if not (math.isfinite(self.lost_grace) and self.lost_grace >= 0):
+            raise ValueError("lost_grace must be finite and >= 0")
+        if not (
+            math.isfinite(self.scroll_ticks_per_sec)
+            and 0 < self.scroll_ticks_per_sec <= MAX_SCROLL_TICKS_PER_SEC
+        ):
+            raise ValueError(
+                f"scroll_ticks_per_sec must be finite and in (0, {MAX_SCROLL_TICKS_PER_SEC}]"
+            )
+        for name in ("scroll_speed", "hscroll_speed"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value == 0
+                or abs(value) > MAX_WHEEL_UNITS
+            ):
+                raise ValueError(
+                    f"{name} must be a non-zero whole number of wheel units "
+                    f"(|value| <= {MAX_WHEEL_UNITS}; 120 = one notch; negative reverses)"
+                )
+        if not isinstance(self.right_release_fist_guard, bool):
+            raise ValueError("right_release_fist_guard must be True or False")
 
 
 @dataclass(frozen=True)
@@ -181,7 +253,8 @@ def right_pinch_ratio(hand, frame_w: int, frame_h: int) -> float:
 
 
 class PointerController:
-    def __init__(self, mouse, engine, screen_size, config: PointerConfig | None = None):
+    def __init__(self, mouse, engine, screen_size, config: PointerConfig | None = None,
+                 clock=time.perf_counter):
         self.mouse = mouse
         self.engine = engine
         self.screen_w, self.screen_h = screen_size
@@ -199,6 +272,12 @@ class PointerController:
         self.min_pinch_ratio: float | None = None
         self._resume_pending = False   # True: next cursor move starts from the real cursor
         self.release_pending = False   # True: Windows refused a button release, still retrying
+        # The loop and the watchdog thread both call in: every entry point
+        # takes this lock, so mouse calls never interleave.
+        self._lock = threading.RLock()
+        self._clock = clock
+        self._last_service = clock()   # when update()/no_hand() last finished
+        self.watchdog_trips = 0        # times the watchdog had to release input
         self._reset_pointer_state()
 
     # ------------------------------------------------------------------
@@ -226,13 +305,34 @@ class PointerController:
         self.cursor_history = deque()
         self._scroll_acc = 0.0
         self._last_scroll_dir = "NONE"
+        # True when a left pinch / drag already owned the hand when this frame
+        # began: it keeps the hand for the whole frame (see _right_pinch).
+        self._left_owned_at_start = False
 
+    @_serialized
     def release_all(self) -> None:
         """Never leave the mouse button held; forget any pinch in progress."""
         if self.dragging or self.release_pending:
             self._release_button()
+        self._flush_adapter_buttons()   # a click whose release the adapter still owes
         self._reset_pointer_state()
         self._resume_pending = True   # the cursor resumes from where it stands
+
+    def _flush_adapter_buttons(self) -> None:
+        """One try to release every button the mouse adapter itself still holds.
+
+        release_all() runs at shutdown, pause and tracking loss, where no further
+        frame will retry. Never raises: it is called from a finally block.
+        """
+        if not self._adapter_holds_a_button():
+            return
+        release = getattr(self.mouse, "release_buttons", None)
+        if release is None:
+            return
+        try:
+            release()
+        except Exception:
+            pass
 
     def _release_button(self, attempts: int = 3) -> bool:
         """Release the left button, remembering it if Windows refuses.
@@ -252,6 +352,70 @@ class PointerController:
     def _retry_release(self) -> None:
         if self.release_pending:
             self._release_button(attempts=1)
+        if self._adapter_holds_a_button():
+            release = getattr(self.mouse, "release_buttons", None)
+            if release is not None:
+                release()
+
+    def _adapter_holds_a_button(self) -> bool:
+        """True when the mouse adapter itself says a release is unresolved
+        (SendInputMouse.buttons_held()). Backends without it never say so."""
+        held = getattr(self.mouse, "buttons_held", None)
+        if held is None:
+            return False
+        try:
+            return bool(held())
+        except Exception:
+            return False
+
+    @property
+    def input_safe_to_press(self) -> bool:
+        """False while any button release is unconfirmed: nothing may press.
+
+        One gate for every action that starts with a press (left click, drag,
+        right click), instead of a different check in each handler.
+        """
+        return not self.release_pending and not self._adapter_holds_a_button()
+
+    def watchdog_check(self, now: float | None = None, stale_after: float = 1.0) -> bool:
+        """Called from another thread. Releases input when the loop has stopped.
+
+        If update()/no_hand() has not finished for `stale_after` seconds while a
+        drag, a pinch, a right pinch or an unconfirmed release is active, the
+        main loop is stuck (a slow frame, a blocked call): the button is
+        released and the pinch dropped without a click. The hand must then open
+        once before anything can start again. Returns True when it did that.
+
+        It never waits for the loop: if the controller is busy inside update()
+        the loop is alive and there is nothing to do.
+        """
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            now = self._clock() if now is None else now
+            if not (now - self._last_service >= stale_after):
+                return False
+            if self.paused:
+                return False
+
+            if self.release_pending or self._adapter_holds_a_button():
+                self._retry_release()       # keep trying while the loop is away
+
+            active = self.dragging or self.pinching or self.right_pinching
+            if not active:
+                return False
+
+            if self.dragging:
+                self._release_button()
+            self._reset_pointer_state()
+            self._resume_pending = True
+            self._await_neutral = True
+            self._right_await_neutral = True
+            self.engine.reset()
+            self.watchdog_trips += 1
+            return True
+        finally:
+            self._lock.release()
 
     def _prune_history(self, now: float) -> None:
         """Drop samples older than the anchor window (bounds memory and makes
@@ -270,16 +434,19 @@ class PointerController:
                 return (x, y)
         return None
 
+    @_serialized
     def pause(self) -> None:
         self.release_all()
         self.engine.reset()
         self.paused = True
 
+    @_serialized
     def resume(self) -> None:
         self.paused = False
         self._await_neutral = True
         self._right_await_neutral = True
 
+    @_serialized
     def toggle_pause(self) -> bool:
         if self.paused:
             self.resume()
@@ -291,6 +458,7 @@ class PointerController:
     # Per-frame entry points
     # ------------------------------------------------------------------
 
+    @_serving
     def no_hand(self, now: float) -> FrameStatus:
         """Call every frame the hand is missing (or not trusted)."""
         self._retry_release()
@@ -318,6 +486,7 @@ class PointerController:
 
         return FrameStatus("NO HAND", tracking_lost=newly_lost)
 
+    @_serving
     def update(self, hand, result, is_fist, frame_w: int, frame_h: int,
                now: float, dt: float) -> FrameStatus:
         """Call every frame a trusted hand is present.
@@ -346,6 +515,10 @@ class PointerController:
         else:
             self._scroll_acc = 0.0
             self._last_scroll_dir = "NONE"
+            # Who owned the hand when this frame began keeps it all frame long:
+            # _pinch() may release the left pinch, and _right_pinch() must not
+            # read that as "nobody owns it" and acquire on the same sample.
+            self._left_owned_at_start = self.pinching or self.dragging
             self._pinch(hand, is_fist, frame_w, frame_h, now)
             self._right_pinch(hand, is_fist, frame_w, frame_h, now)
 
@@ -367,7 +540,7 @@ class PointerController:
     def _leave_pointing(self) -> None:
         """Entering scroll mode: never leave the mouse button held."""
         if self.dragging:
-            self.mouse.up()
+            self._release_button()          # retried and remembered if refused
         self.dragging = False
         self.pinching = False
         self.right_pinching = False
@@ -436,7 +609,7 @@ class PointerController:
             not self.pinching
             and not self._await_neutral
             # Never press again while the last release is unconfirmed.
-            and not self.release_pending
+            and self.input_safe_to_press
             # One owner at a time: a right pinch in progress keeps the hand.
             and not self.right_pinching
             and distance < cfg.pinch_threshold
@@ -488,9 +661,10 @@ class PointerController:
         # Hold-to-drag.
         if self.pinching and not self.dragging:
             if now - self.pinch_start >= cfg.hold_threshold:
-                if self.mouse.down() is False:
-                    # Windows refused the press: this is not a drag and no
-                    # button is held. The fingers must open before a new pinch.
+                if not self.input_safe_to_press or self.mouse.down() is False:
+                    # Windows refused the press (or a release is unconfirmed):
+                    # this is not a drag and no button is held. The fingers
+                    # must open before a new pinch.
                     self.pinching = False
                     self.pinch_anchor = None
                     self._await_neutral = True
@@ -586,7 +760,9 @@ class PointerController:
         if self._right_await_neutral and distance > cfg.right_release_threshold:
             self._right_await_neutral = False
 
-        owner_busy = self.pinching or self.dragging
+        # The left owner as the frame began counts too: _pinch() has already
+        # run this frame and may just have released it (see update()).
+        owner_busy = self.pinching or self.dragging or self._left_owned_at_start
         busy = owner_busy or self._await_neutral
 
         # A right pinch that lost to the left one (or to a drag) must open
@@ -605,6 +781,7 @@ class PointerController:
                 and not self._right_await_neutral
                 # A left pinch being confirmed keeps priority on a tie.
                 and self._pinch_seen == 0
+                and self.input_safe_to_press
                 and distance < cfg.right_pinch_threshold
                 and not is_fist()
             )
@@ -619,7 +796,12 @@ class PointerController:
             self.right_pinching = False
             self.right_anchor = None
             abandoned, self._right_abandoned = self._right_abandoned, False
-            if not owner_busy and not abandoned and not is_fist():
+            if (
+                not owner_busy
+                and not abandoned
+                and self.input_safe_to_press
+                and not (cfg.right_release_fist_guard and is_fist())
+            ):
                 self.mouse.right_click()          # the cursor is still parked here
                 self._cursor_hold_until = now + cfg.right_click_settle
                 # A right click between two left clicks ends the pending pair.

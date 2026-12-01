@@ -254,7 +254,14 @@ class SendInputMouse:
     one gesture covers every monitor, including ones left of or above the
     primary. Coordinates handed in are relative to the virtual desktop's
     top-left corner, matching size() and position().
+
+    Every button method returns True only when Windows inserted every event, so
+    the controller can tell a refused press or release from an accepted one.
+    While a release is unresolved (buttons_held()), this adapter sends nothing
+    that moves the pointer or presses a button: it only retries the release.
     """
+
+    acknowledges_input = True
 
     def __init__(self, user32=None, metrics=None):
         if user32 is None:
@@ -334,16 +341,26 @@ class SendInputMouse:
     def _send(self, flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> int:
         return self._send_many([(flags, dx, dy, data)])
 
-    def move(self, x: int, y: int) -> None:
-        if self._stuck:
-            self.release_buttons()          # a refused release is retried first
-        self._send(
+    def _blocked_by_unresolved_release(self) -> bool:
+        """Retry every refused release once; True while any is still refused.
+
+        A button Windows may still consider held must not be dragged around by
+        a later move, nor joined by a new press.
+        """
+        return bool(self._stuck) and not self.release_buttons()
+
+    def move(self, x: int, y: int) -> bool:
+        if self._blocked_by_unresolved_release():
+            return False
+        return self._send(
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             self._normalise(x, self._vw),
             self._normalise(y, self._vh),
-        )
+        ) == 1
 
     def down(self) -> bool:
+        if self._blocked_by_unresolved_release():
+            return False
         return self._send(MOUSEEVENTF_LEFTDOWN) == 1
 
     def up(self) -> bool:
@@ -360,9 +377,12 @@ class SendInputMouse:
 
         If only the press went in, the release is sent on its own (a bounded
         number of tries) so a button is never left held. A release that still
-        is not accepted is remembered in buttons_held() and retried on the next
-        move. Returns True only when both events were inserted.
+        is not accepted is remembered in buttons_held() and retried by the next
+        controller frame (release_buttons()). Returns True only when both events were inserted, and False
+        without sending anything while an earlier release is still unresolved.
         """
+        if self._blocked_by_unresolved_release():
+            return False
         inserted = self._send_many([(down_flag, 0, 0, 0), (up_flag, 0, 0, 0)])
         if inserted == 1:
             for _ in range(self.RELEASE_RETRIES):
@@ -389,17 +409,18 @@ class SendInputMouse:
     def right_click(self) -> bool:
         return self._press_release(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
 
-    def scroll(self, units: int) -> None:
-        self._send(MOUSEEVENTF_WHEEL, data=int(units))
+    def scroll(self, units: int) -> bool:
+        """True when Windows inserted the wheel event (not that an app used it)."""
+        return self._send(MOUSEEVENTF_WHEEL, data=int(units)) == 1
 
     def hscroll(self, direction: str, ticks: int = 1, notches_per_tick: int = 2,
-                units_per_tick: int | None = None) -> None:
+                units_per_tick: int | None = None) -> bool | None:
         """Horizontal wheel. units_per_tick (wheel units, 120 = one notch)
-        overrides notches_per_tick when given."""
+        overrides notches_per_tick when given. None: no direction, nothing sent."""
         delta = _hscroll_delta(direction, ticks, notches_per_tick, units_per_tick)
         if delta is None:
-            return
-        self._send(MOUSEEVENTF_HWHEEL, data=delta)
+            return None
+        return self._send(MOUSEEVENTF_HWHEEL, data=delta) == 1
 
 
 def create_mouse(backend: str = "pyautogui"):
@@ -412,7 +433,15 @@ def create_mouse(backend: str = "pyautogui"):
 
 
 class WindowsMouse:
-    """Mouse output for the pointer controller (PyAutoGUI + Win32 wheel)."""
+    """Mouse output for the pointer controller (PyAutoGUI + Win32 wheel).
+
+    Best-effort: PyAutoGUI's Windows code calls the superseded mouse_event and
+    catches PermissionError / OSError itself, so down/up/click return None and
+    a refused event cannot be told from an accepted one. The controller treats
+    None as success. Use --backend sendinput for input that is acknowledged.
+    """
+
+    acknowledges_input = False
 
     def __init__(self):
         if not IS_WINDOWS:

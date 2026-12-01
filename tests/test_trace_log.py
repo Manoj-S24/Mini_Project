@@ -104,7 +104,7 @@ def test_a_right_click_session_is_fully_visible_in_the_trace(tmp_path):
     assert float(click_rows[0]["right_ratio"]) > 0.40
 
     lost = rows[-1]
-    assert lost["hand"] == "0" and lost["right_ratio"] == "" and lost["score"] == ""
+    assert lost["hand"] == "0" and lost["right_ratio"] == "" and lost["handedness_score"] == ""
 
 
 def test_tracing_does_not_change_what_the_controller_does(tmp_path):

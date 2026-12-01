@@ -14,6 +14,8 @@ Importing this module has no side effects; everything starts in main().
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import math
 import sys
 import time
 import traceback
@@ -27,13 +29,22 @@ from gesture_recognizer import GestureRecognizer
 from hand_tracker import HandTracker, hand_is_plausible, select_hand
 from pointer_controller import PointerConfig, PointerController
 from trace_log import FrameTrace, TracingMouse
+from watchdog import Watchdog
 from win_input import Hotkeys, create_mouse, foreground_is_elevated
 
 WINDOW_TITLE = "Universal Gesture Pointer"
 ELEVATED_TARGET_WARNING = "Target window is elevated: run as Administrator"
 INPUT_REJECTED_WARNING = "Windows rejected mouse input (elevated window or locked desktop?)"
 BUTTON_STUCK_WARNING = "Mouse button release was rejected: retrying"
+WATCHDOG_WARNING = "Watchdog released the mouse: a frame stalled"
 INPUT_REJECTED_SHOWN_FOR = 3.0   # seconds the overlay keeps that warning
+
+# The watchdog releases input when no frame was processed for this long while a
+# button or pinch is active. Normal frames take ~33 ms, so anything under 0.2 s
+# could fire during ordinary work; a minute is already "the loop is dead".
+WATCHDOG_MIN_SECONDS = 0.2
+WATCHDOG_MAX_SECONDS = 60.0
+WATCHDOG_DEFAULT_SECONDS = 1.0
 
 # One Euro filter tuning (see cursor_filter.py). Measured on the project's C
 # engine at 30 fps: beta 8 -> 44 ms lag when pointing slowly; beta 15 -> 28 ms
@@ -61,6 +72,41 @@ def usable_hand(hands, min_score):
     if min_score > 0 and hand.score < min_score:
         return None
     return hand
+
+
+def check_watchdog_seconds(value):
+    """Validate --watchdog-seconds; None (watchdog off) passes through."""
+    if value is None:
+        return None
+    if not (
+        isinstance(value, (int, float))
+        and math.isfinite(value)
+        and WATCHDOG_MIN_SECONDS <= value <= WATCHDOG_MAX_SECONDS
+    ):
+        raise ValueError(
+            f"--watchdog-seconds must be between {WATCHDOG_MIN_SECONDS:g} and "
+            f"{WATCHDOG_MAX_SECONDS:g} (use --no-watchdog to turn it off)"
+        )
+    return float(value)
+
+
+def make_watchdog(controller, seconds):
+    """A Watchdog for the controller, or None when seconds is None (off)."""
+    if seconds is None:
+        return None
+    return Watchdog(controller, stale_after=seconds)
+
+
+def backend_notice(mouse):
+    """A one-line warning when the backend cannot tell whether input was
+    accepted (PyAutoGUI), otherwise None. Backends that do not say get none."""
+    if getattr(mouse, "acknowledges_input", None) is False:
+        return (
+            "Note: the pyautogui backend is best-effort: it cannot report a refused "
+            "click or button release (the trace marks its results 'unknown'). "
+            "Use --backend sendinput for acknowledged input."
+        )
+    return None
 
 
 def rebase_scroll(recognizer) -> None:
@@ -130,6 +176,8 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
     elevation_checked_at = None
     rejected_seen = 0
     rejected_until = 0.0
+    watchdog_seen = 0
+    watchdog_until = 0.0
 
     while max_frames is None or iterations < max_frames:
         iterations += 1
@@ -155,6 +203,10 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             rebase_scroll(recognizer)
             if status.tracking_lost:
                 recognizer.reset()
+            if trace is not None:
+                trace.record_no_frame(
+                    now, status, diag, controller, proc_ms=(clock() - now) * 1000.0
+                )
             if apply_ui_action(show(None), diag):
                 return
             sleep(0.005)
@@ -175,6 +227,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         hand = usable_hand(hands, controller.cfg.min_hand_score)
 
         fist = False
+        stable = ""
         if hand is None:
             status = controller.no_hand(now)
             rebase_scroll(recognizer)
@@ -183,6 +236,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             diag.raw_gesture = "NONE"
         else:
             result = recognizer.process(hand)
+            stable = result.gesture
             is_fist = getattr(recognizer, "is_fist", None)
             fist = bool(is_fist(hand)) if is_fist is not None else False
             status = controller.update(
@@ -205,7 +259,10 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         diag.latency.add((clock() - captured_at) * 1000.0)
 
         if trace is not None:
-            trace.record(now, hand, status, diag, controller)
+            trace.record(
+                now, hand, status, diag, controller,
+                stable=stable, proc_ms=(clock() - now) * 1000.0,
+            )
 
         # UIPI check: probing the foreground process token is cheap but not
         # free, and the target changes slowly, so poll it twice a second.
@@ -223,7 +280,18 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         if now < rejected_until and diag.warning is None:
             diag.warning = INPUT_REJECTED_WARNING
 
-        if getattr(controller, "release_pending", False):
+        # The watchdog released input because a frame stalled: say so for a while.
+        tripped = getattr(controller, "watchdog_trips", 0)
+        if isinstance(tripped, int) and tripped > watchdog_seen:
+            watchdog_seen = tripped
+            watchdog_until = now + INPUT_REJECTED_SHOWN_FOR
+        if now < watchdog_until and diag.warning is None:
+            diag.warning = WATCHDOG_WARNING
+
+        if (
+            getattr(controller, "release_pending", False)
+            or getattr(controller, "input_safe_to_press", True) is False
+        ):
             diag.warning = BUTTON_STUCK_WARNING
 
         color = (0, 0, 255) if status.label in ("NO HAND", "PAUSED") else (0, 255, 0)
@@ -269,6 +337,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="ratios tighter than this click even if the hand looks like a fist (default: %(default)s = disabled)",
     )
     parser.add_argument(
+        "--right-pinch-timeout", type=float, default=PointerConfig.right_pinch_timeout,
+        help="seconds the thumb and middle finger may stay together before the pinch "
+             "stops counting as a click (default: %(default)s; raise it if slow, "
+             "deliberate right clicks are being dropped)",
+    )
+    parser.add_argument(
+        "--right-release-fist-guard", action="store_true",
+        help="also drop a right click whose pinch opens while the hand looks like a "
+             "fist (default: off; the fist test then only decides whether a pinch may start)",
+    )
+    parser.add_argument(
+        "--watchdog-seconds", type=float, default=WATCHDOG_DEFAULT_SECONDS,
+        help="release a held button / pinch when no frame was processed for this long "
+             f"(default: %(default)s; allowed {WATCHDOG_MIN_SECONDS:g} s to "
+             f"{WATCHDOG_MAX_SECONDS:g} s)",
+    )
+    parser.add_argument(
+        "--no-watchdog", action="store_true",
+        help="turn the stalled-loop watchdog off",
+    )
+    parser.add_argument(
         "--pinch-confirm-frames", type=int, default=PointerConfig.pinch_confirm_frames,
         help="consecutive frames a pinch must be seen before it counts "
              "(default: %(default)s; 2-3 rejects one-frame glitches but adds ~33 ms per frame at 30 fps)",
@@ -295,6 +384,8 @@ def config_from_args(args) -> PointerConfig:
         fist_override_ratio=args.fist_override,
         min_hand_score=args.min_hand_score,
         pinch_confirm_frames=args.pinch_confirm_frames,
+        right_pinch_timeout=args.right_pinch_timeout,
+        right_release_fist_guard=args.right_release_fist_guard,
     )
 
 
@@ -307,10 +398,22 @@ def main(argv=None) -> int:
         return 2
 
     try:
+        watchdog_seconds = (
+            None if args.no_watchdog else check_watchdog_seconds(args.watchdog_seconds)
+        )
+    except ValueError as error:
+        print(f"Invalid watchdog setting: {error}")
+        return 2
+
+    try:
         mouse = create_mouse(args.backend)
     except RuntimeError as error:
         print(error)
         return 2
+
+    notice = backend_notice(mouse)
+    if notice:
+        print(notice)
 
     engine = load_engine()
     engine.configure(FILTER_MIN_CUTOFF, FILTER_BETA, FILTER_D_CUTOFF)
@@ -321,14 +424,21 @@ def main(argv=None) -> int:
     trace = None
     if args.trace:
         mouse = TracingMouse(mouse)           # forwards every call unchanged
+        meta = {
+            "backend": args.backend,
+            "acknowledges_input": mouse.acknowledges_input,
+            "screen": list(screen),
+            "watchdog_seconds": watchdog_seconds,
+            "config": dataclasses.asdict(config),
+        }
         try:
-            trace = FrameTrace(args.trace, mouse)
+            trace = FrameTrace(args.trace, mouse, meta=meta)
         except OSError as error:
             print(f"Cannot write the trace file: {error}")
             return 2
         print(f"Trace: writing every frame to {args.trace}")
 
-    camera = tracker = controller = None
+    camera = tracker = controller = watchdog = None
     exit_code = 0
 
     try:
@@ -336,6 +446,9 @@ def main(argv=None) -> int:
         tracker = HandTracker(max_hands=1, mirrored=True)
         recognizer = GestureRecognizer()
         controller = PointerController(mouse, engine, screen, config)
+        watchdog = make_watchdog(controller, watchdog_seconds)
+        if watchdog is not None:
+            watchdog.start()
 
         print(
             "Running. Q = quit, Ctrl+Alt+Q = quit anywhere, "
@@ -362,6 +475,9 @@ def main(argv=None) -> int:
             print("Error:", error)
             traceback.print_exc()
     finally:
+        # Stop the watchdog first so it cannot race the final release below.
+        if watchdog is not None:
+            watchdog.stop()
         # Always release the mouse button when the application closes.
         if controller is not None:
             controller.release_all()

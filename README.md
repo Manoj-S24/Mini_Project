@@ -34,6 +34,12 @@ rebuild after changing `cursor_engine.c`.
 across the whole virtual desktop, so one gesture reaches monitors left of or
 above the primary; use it on multi-monitor setups.
 
+The default pyautogui backend is **best-effort**: it cannot report a click or
+button release that Windows refused, so the program cannot tell and the trace
+marks its results `unknown`. `--backend sendinput` acknowledges every event
+(and the program says so at start-up when it is not in use). Neither was run on
+real Windows hardware while this was written; see the smoke test below.
+
 ## Gestures
 
 | Gesture                                      | Action                                                         |
@@ -61,7 +67,9 @@ click": the cursor is released and nothing fires when they open.
 
 One gesture owns the hand at a time: while a thumb-middle pinch is held, a
 thumb-index pinch cannot start (and the other way round); if both close in the
-same frame the left pinch wins. A second quick pinch is snapped onto the first
+same frame the left pinch wins. The pinch that owned the hand when a frame
+began keeps it for that whole frame: the other pinch cannot start on the very
+frame the owner releases, it has to open once and close again. A second quick pinch is snapped onto the first
 click only when it lands within `PointerConfig.double_click_snap_px` (30 px) of
 it; aimed at another spot it clicks there. `pinch_confirm_frames` (default 1)
 can require several consecutive frames before a pinch counts. Scrolling uses
@@ -97,10 +105,43 @@ desktop) is counted and the overlay shows a warning.
 
 ## Finding out why a click failed
 
-`python python/main.py --trace trace.csv` writes one row per frame (hand seen,
-confidence, raw and debounced gesture, fist, both pinch ratios, pinch state,
-cursor position) and every mouse event with its position. Do about ten failing
-right clicks and read the rows around them.
+`python python/main.py --trace trace.csv` writes one row per loop pass and a
+`trace.csv.meta.json` naming the backend and every setting. Columns:
+`kind` (`frame`, or `no_frame` for a pass without a camera frame), `hand`,
+`handedness_score` (MediaPipe's left/right confidence, not landmark quality),
+`raw` and `stable` gesture (stable is what the controller acts on), `label`,
+`fist`, both pinch ratios, pinch/drag state, the two wait-for-open flags,
+`release_pending`, `held` (buttons the adapter could not release), cursor
+position, `events` (button calls with position), `results` (what the backend
+answered: `ok`, `REFUSED`, `unknown`, `ERR:...`) and `proc_ms`.
+Do about ten failing right clicks and read the rows around them. Do not commit
+trace files (they are in `.gitignore`).
+
+## Right click: the gates a real trace showed
+
+In one 50-attempt session, 36 right pinches clicked. Of the 14 that did not:
+7 were held longer than `right_pinch_timeout` (1.0 s; those count as a resting
+hand, not a click) - raise it with `--right-pinch-timeout 2.0` if you click
+slowly; 5 opened while the hand was classified as a fist and the old release
+test threw the click away (now only the *start* of a pinch is fist-tested;
+`--right-release-fist-guard` restores the old rule); 2 were scroll mode or a
+left-to-right handoff. Whether a given miss was intent is not something the
+trace can prove, which is why the timeout default is unchanged.
+
+## Safety: refused releases and stalled frames
+
+* A refused button release is retried every frame; while one is unresolved
+  (`release_pending`, or `buttons_held()` on the SendInput adapter) nothing
+  presses: no left click, drag or right click. The SendInput adapter also stops
+  moving the pointer until the release is accepted. The same retry applies when
+  scroll mode interrupts a drag.
+* A watchdog thread releases a held button or pinch when no frame was
+  processed for `--watchdog-seconds` (default 1.0; `--no-watchdog` turns it
+  off). After it fires, the hand must open once before anything starts. It
+  needs the stalled code to let other Python threads run; whether MediaPipe's
+  blocking call does was not established.
+* `lost_grace`, `scroll_ticks_per_sec`, `scroll_speed` and `hscroll_speed` are
+  validated: finite numbers, whole wheel units (non-zero, at most 12000).
 
 ## Tuning the left click (when a pinch is missed)
 
@@ -173,3 +214,5 @@ machine to build `cursor_engine.c`, and one asserts the non-Windows error path.
 6. Press D: overlay shows raw/stable gesture, ratio, FPS, latency, engine.
 7. Ctrl+Alt+P pauses (button released), Ctrl+Alt+Q quits from another window.
 8. Focus an elevated window: overlay shows the elevation warning.
+9. With `--trace`, do 20 right clicks and 20 left clicks: no right click may
+   directly follow a left click, and `results` should never say `REFUSED`.
