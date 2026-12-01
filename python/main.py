@@ -62,11 +62,6 @@ ACTIVE_REGION = 1.0
 # On pinch start, jump back this many cursor updates so the click lands
 # where you aimed, not where the index tip drifted while pinching.
 PINCH_ANCHOR_FRAMES = 5
-# Pinch stability
-PINCH_CONFIRM_FRAMES = 3
-RELEASE_CONFIRM_FRAMES = 3
-PINCH_MIN_CLICK_TIME = 0.08
-PINCH_SMOOTHING = 0.65
 
 # After this many failed frame reads in a row, try to reconnect the camera.
 MAX_CAMERA_FAILURES = 90
@@ -152,9 +147,6 @@ recognizer = GestureRecognizer()
 pinching = False
 dragging = False
 pinch_start_time = 0.0
-pinch_distance_smoothed = None
-pinch_confirm_count = 0
-release_confirm_count = 0
 
 previous_time = time.perf_counter()
 
@@ -221,7 +213,6 @@ def apply_active_region(value):
 def main():
     global camera, tracker
     global pinching, dragging, pinch_start_time, previous_time
-    global pinch_distance_smoothed, pinch_confirm_count, release_confirm_count
 
     fps = 0.0
     camera_failures = 0
@@ -319,9 +310,6 @@ def main():
                     pinch_anchor = None
                     drag_offset = None
                     cursor_history.clear()
-                    pinch_distance_smoothed = None
-                    pinch_confirm_count = 0
-                    release_confirm_count = 0
 
                     direction = result.scroll_direction
 
@@ -357,62 +345,35 @@ def main():
                     last_scroll_direction = "NONE"
 
                     # 4. Detect thumb-index pinch (distance relative to hand size).
-                distance = pinch_ratio(hand, frame_w, frame_h)
+                    distance = pinch_ratio(hand, frame_w, frame_h)
 
-                # Smooth pinch distance to reduce landmark jitter.
-                if pinch_distance_smoothed is None:
-                    pinch_distance_smoothed = distance
-                else:
-                    pinch_distance_smoothed = (
-                        PINCH_SMOOTHING * distance
-                        + (1.0 - PINCH_SMOOTHING) * pinch_distance_smoothed
-                    )
-
-                distance = pinch_distance_smoothed
-
-                # Pinch begins only after consecutive confirmation frames.
-                if not pinching:
-                
+                    # Pinch begins (a closed fist does not count).
                     if (
-                        distance < PINCH_THRESHOLD
+                        not pinching
+                        and distance < PINCH_THRESHOLD
                         and not recognizer.is_fist(hand)
                     ):
-                        pinch_confirm_count += 1
-                    else:
-                        pinch_confirm_count = 0
-
-                    if pinch_confirm_count >= PINCH_CONFIRM_FRAMES:
-                    
                         pinching = True
                         dragging = False
                         drag_offset = None
-                        release_confirm_count = 0
-                        pinch_confirm_count = 0
                         pinch_start_time = time.perf_counter()
 
-                        # Freeze cursor at the last stable position.
+                        # Freeze the cursor where you were aiming a few
+                        # frames ago, before the fingers started closing.
                         if cursor_history:
                             pinch_anchor = cursor_history[0]
                             pyautogui.moveTo(*pinch_anchor)
                         else:
                             pinch_anchor = tuple(pyautogui.position())
 
-                # Pinch release is also confirmed across multiple frames.
-                elif pinching:
-                
-                    if distance > RELEASE_THRESHOLD:
-                        release_confirm_count += 1
-                    else:
-                        release_confirm_count = 0
-
-                    if release_confirm_count >= RELEASE_CONFIRM_FRAMES:
-                    
-                        elapsed = time.perf_counter() - pinch_start_time
+                    # Pinch ends.
+                    elif pinching and distance > RELEASE_THRESHOLD:
 
                         if dragging:
+                            # A held pinch becomes a drag; release the mouse button.
                             pyautogui.mouseUp(button="left")
-
-                        elif elapsed >= PINCH_MIN_CLICK_TIME:
+                        else:
+                            # A short pinch becomes a single click.
                             pyautogui.click(button="left")
 
                         dragging = False
@@ -420,21 +381,14 @@ def main():
                         pinch_anchor = None
                         drag_offset = None
 
-                        release_confirm_count = 0
-                        pinch_confirm_count = 0
-                        pinch_distance_smoothed = None
+                    # 5. Detect hold-to-drag.
+                    if pinching and not dragging:
+                        elapsed = time.perf_counter() - pinch_start_time
 
-
-                # 5. Hold-to-drag.
-                if pinching and not dragging:
-                
-                    elapsed = time.perf_counter() - pinch_start_time
-
-                    if elapsed >= HOLD_THRESHOLD:
-                    
-                        pyautogui.mouseDown(button="left")
-                        dragging = True
-                        drag_offset = None
+                        if elapsed >= HOLD_THRESHOLD:
+                            pyautogui.mouseDown(button="left")
+                            dragging = True
+                            drag_offset = None
 
                 # 6. Display current gesture state.
                 if dragging:
@@ -548,9 +502,6 @@ def main():
                 scroll_accumulator = 0.0
                 last_scroll_direction = "NONE"
                 cursor_history.clear()
-                pinch_distance_smoothed = None
-                pinch_confirm_count = 0
-                release_confirm_count = 0
 
                 recognizer.reset()
                 engine.reset_smoothing()
