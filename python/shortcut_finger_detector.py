@@ -1,11 +1,12 @@
+
 """Independent, conservative finger detector for the left-hand shortcut path.
 
-This module intentionally does not import or modify GestureRecognizer.  It uses
+This module intentionally does not import or modify GestureRecognizer. It uses
 only the existing Hand.landmarks contract (21 normalized x/y/z landmarks).
 
-The detector returns an UNCERTAIN state for borderline or contradictory
-measurements.  Shortcut code must never turn UNCERTAIN into a guessed bit.
-Thresholds are conservative starting values and still require webcam tuning.
+Finger states use hysteresis. Confidence is calculated against the same
+thresholds that accepted the state, so a valid hysteresis state is not
+incorrectly rejected by a second, stricter confidence threshold.
 """
 
 from __future__ import annotations
@@ -69,12 +70,25 @@ def _angle(a, b, c) -> float:
     """Return angle ABC in degrees; 180 degrees is a straight finger."""
     ba = tuple(a[i] - b[i] for i in range(3))
     bc = tuple(c[i] - b[i] for i in range(3))
+
     mag_ba = math.sqrt(sum(value * value for value in ba))
     mag_bc = math.sqrt(sum(value * value for value in bc))
+
     if mag_ba <= 1e-9 or mag_bc <= 1e-9:
         return 0.0
+
     cosine = sum(ba[i] * bc[i] for i in range(3)) / (mag_ba * mag_bc)
     return math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
+
+
+def _margin_confidence(margin: float, scale: float) -> float:
+    """Confidence starts at the accepted boundary and rises with margin."""
+    if scale <= 0:
+        raise ValueError("confidence scale must be positive")
+
+    return MIN_FINGER_CONFIDENCE + (
+        1.0 - MIN_FINGER_CONFIDENCE
+    ) * _clamp01(margin / scale)
 
 
 class ShortcutFingerDetector:
@@ -82,23 +96,26 @@ class ShortcutFingerDetector:
 
     Long fingers use PIP angle plus fingertip reach relative to palm length.
     Thumb uses IP angle plus thumb-tip separation from the index MCP relative
-    to palm width.  Borderline observations are returned as None.
+    to palm width.
 
-    set_frame_size() should be called with the camera frame dimensions.  The
-    z coordinate is scaled like x, following MediaPipe's normalized landmark
-    convention.  No global/user calibration is stored.
+    Borderline observations remain uncertain. Confidence is consistent with
+    the threshold branch that accepted each finger state.
     """
 
     def __init__(self) -> None:
         self._width = 1.0
         self._height = 1.0
-        self._previous: dict[str, FingerState] = {name: None for name in FINGER_NAMES}
+        self._previous: dict[str, FingerState] = {
+            name: None for name in FINGER_NAMES
+        }
 
     def set_frame_size(self, width: int, height: int) -> None:
         if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
             raise ValueError("frame width and height must be numeric")
+
         if width <= 0 or height <= 0:
             raise ValueError("frame width and height must be positive")
+
         self._width = float(width)
         self._height = float(height)
 
@@ -109,107 +126,230 @@ class ShortcutFingerDetector:
 
     def _points(self, hand):
         landmarks = getattr(hand, "landmarks", None)
+
         if landmarks is None or len(landmarks) != 21:
-            raise ValueError("shortcut detection requires exactly 21 hand landmarks")
+            raise ValueError(
+                "shortcut detection requires exactly 21 hand landmarks"
+            )
 
         points = []
+
         for index, point in enumerate(landmarks):
             if len(point) != 3:
-                raise ValueError(f"landmark {index} must contain x, y and z")
+                raise ValueError(
+                    f"landmark {index} must contain x, y and z"
+                )
+
             x, y, z = (float(value) for value in point)
+
             if not all(math.isfinite(value) for value in (x, y, z)):
-                raise ValueError(f"landmark {index} contains a non-finite coordinate")
-            points.append((x * self._width, y * self._height, z * self._width))
+                raise ValueError(
+                    f"landmark {index} contains a non-finite coordinate"
+                )
+
+            points.append(
+                (
+                    x * self._width,
+                    y * self._height,
+                    z * self._width,
+                )
+            )
+
         return points
 
-    def _classify_long(self, name: str, angle: float, reach: float) -> tuple[FingerState, float]:
+    def _classify_long(
+        self,
+        name: str,
+        angle: float,
+        reach: float,
+    ) -> tuple[FingerState, float]:
+
         previous = self._previous[name]
 
+        # Select the same thresholds used for state classification.
         if previous is True:
-            if angle >= 147.0 and reach >= 0.62:
-                state = True
-            elif angle <= 124.0 or reach <= 0.46:
-                state = False
-            else:
-                return None, 0.0
+            extend_angle, extend_reach = 147.0, 0.62
+            fold_angle, fold_reach = 124.0, 0.46
+
         elif previous is False:
-            if angle >= 163.0 and reach >= 0.80:
-                state = True
-            elif angle <= 140.0 or reach <= 0.55:
-                state = False
-            else:
-                return None, 0.0
+            extend_angle, extend_reach = 163.0, 0.80
+            fold_angle, fold_reach = 140.0, 0.55
+
         else:
-            if angle >= 158.0 and reach >= 0.72:
-                state = True
-            elif angle <= 132.0 or reach <= 0.50:
-                state = False
-            else:
-                return None, 0.0
+            extend_angle, extend_reach = 158.0, 0.72
+            fold_angle, fold_reach = 132.0, 0.50
+
+        # Extended: both angle and reach must pass.
+        if angle >= extend_angle and reach >= extend_reach:
+            state = True
+
+            angle_confidence = _margin_confidence(
+                angle - extend_angle, 25.0
+            )
+            reach_confidence = _margin_confidence(
+                reach - extend_reach, 0.25
+            )
+
+            confidence = min(
+                angle_confidence,
+                reach_confidence,
+            )
+
+        # Folded: either clear angle evidence or clear reach evidence.
+        elif angle <= fold_angle or reach <= fold_reach:
+            state = False
+
+            angle_confidence = (
+                _margin_confidence(fold_angle - angle, 30.0)
+                if angle <= fold_angle
+                else 0.0
+            )
+
+            reach_confidence = (
+                _margin_confidence(fold_reach - reach, 0.25)
+                if reach <= fold_reach
+                else 0.0
+            )
+
+            confidence = max(
+                angle_confidence,
+                reach_confidence,
+            )
+
+        else:
+            return None, 0.0
 
         self._previous[name] = state
-        if state:
-            quality = min(_clamp01((angle - 145.0) / 35.0), _clamp01((reach - 0.58) / 0.35))
-        else:
-            angle_evidence = _clamp01((140.0 - angle) / 55.0)
-            reach_evidence = _clamp01((0.64 - reach) / 0.32)
-            quality = max(angle_evidence, reach_evidence)
-        return state, quality
+        return state, confidence
 
-    def _classify_thumb(self, angle: float, spread: float) -> tuple[FingerState, float]:
+    def _classify_thumb(
+        self,
+        angle: float,
+        spread: float,
+    ) -> tuple[FingerState, float]:
+
         previous = self._previous["thumb"]
 
         if previous is True:
-            if angle >= 140.0 and spread >= 0.62:
-                state = True
-            elif spread <= 0.40 or (angle <= 116.0 and spread <= 0.58):
-                state = False
-            else:
-                return None, 0.0
+            extend_angle, extend_spread = 140.0, 0.62
+            fold_spread = 0.40
+            fold_angle, combined_fold_spread = 116.0, 0.58
+
         elif previous is False:
-            if angle >= 158.0 and spread >= 0.78:
-                state = True
-            elif spread <= 0.52 or (angle <= 135.0 and spread <= 0.68):
-                state = False
-            else:
-                return None, 0.0
+            extend_angle, extend_spread = 158.0, 0.78
+            fold_spread = 0.52
+            fold_angle, combined_fold_spread = 135.0, 0.68
+
         else:
-            if angle >= 151.0 and spread >= 0.70:
-                state = True
-            elif spread <= 0.46 or (angle <= 126.0 and spread <= 0.64):
-                state = False
-            else:
-                return None, 0.0
+            extend_angle, extend_spread = 151.0, 0.70
+            fold_spread = 0.46
+            fold_angle, combined_fold_spread = 126.0, 0.64
+
+        # Extended: both angle and spread must pass.
+        if angle >= extend_angle and spread >= extend_spread:
+            state = True
+
+            angle_confidence = _margin_confidence(
+                angle - extend_angle, 30.0
+            )
+            spread_confidence = _margin_confidence(
+                spread - extend_spread, 0.30
+            )
+
+            confidence = min(
+                angle_confidence,
+                spread_confidence,
+            )
+
+        # Folded: either a close thumb spread or a combined angle/spread test.
+        elif (
+            spread <= fold_spread
+            or (
+                angle <= fold_angle
+                and spread <= combined_fold_spread
+            )
+        ):
+            state = False
+
+            spread_confidence = (
+                _margin_confidence(fold_spread - spread, 0.25)
+                if spread <= fold_spread
+                else 0.0
+            )
+
+            combined_confidence = 0.0
+
+            if (
+                angle <= fold_angle
+                and spread <= combined_fold_spread
+            ):
+                angle_confidence = _margin_confidence(
+                    fold_angle - angle, 30.0
+                )
+                combined_spread_confidence = _margin_confidence(
+                    combined_fold_spread - spread, 0.25
+                )
+
+                combined_confidence = min(
+                    angle_confidence,
+                    combined_spread_confidence,
+                )
+
+            confidence = max(
+                spread_confidence,
+                combined_confidence,
+            )
+
+        else:
+            return None, 0.0
 
         self._previous["thumb"] = state
-        if state:
-            quality = min(_clamp01((angle - 135.0) / 40.0), _clamp01((spread - 0.56) / 0.38))
-        else:
-            spread_evidence = _clamp01((0.66 - spread) / 0.30)
-            angle_evidence = _clamp01((132.0 - angle) / 45.0)
-            quality = max(spread_evidence, angle_evidence)
-        return state, quality
+        return state, confidence
 
     def observe(self, hand) -> FingerObservation:
         """Return five confident bits or explicit uncertainty for this frame."""
         points = self._points(hand)
+
         palm_length = _distance(points[0], points[9])
         palm_width = _distance(points[5], points[17])
+
         if palm_length <= 1e-6 or palm_width <= 1e-6:
             raise ValueError("hand landmarks have degenerate palm geometry")
 
-        # Thumb: IP joint angle plus abduction/reach from index MCP.
+        # Thumb: IP joint angle plus separation from index MCP.
         thumb_angle = _angle(points[2], points[3], points[4])
         thumb_spread = _distance(points[4], points[5]) / palm_width
-        thumb_state, thumb_quality = self._classify_thumb(thumb_angle, thumb_spread)
+
+        thumb_state, thumb_confidence = self._classify_thumb(
+            thumb_angle,
+            thumb_spread,
+        )
 
         states: list[FingerState] = [thumb_state]
-        confidence: list[float] = [thumb_quality]
-        for name, (mcp, pip, tip) in _LONG_FINGERS.items():
-            angle = _angle(points[mcp], points[pip], points[tip])
-            reach = _distance(points[mcp], points[tip]) / palm_length
-            state, quality = self._classify_long(name, angle, reach)
-            states.append(state)
-            confidence.append(quality)
+        confidence: list[float] = [thumb_confidence]
 
-        return FingerObservation(tuple(states), tuple(confidence))  # type: ignore[arg-type]
+        for name, (mcp, pip, tip) in _LONG_FINGERS.items():
+            angle = _angle(
+                points[mcp],
+                points[pip],
+                points[tip],
+            )
+
+            reach = _distance(
+                points[mcp],
+                points[tip],
+            ) / palm_length
+
+            state, score = self._classify_long(
+                name,
+                angle,
+                reach,
+            )
+
+            states.append(state)
+            confidence.append(score)
+
+        return FingerObservation(
+            tuple(states),  # type: ignore[arg-type]
+            tuple(confidence),  # type: ignore[arg-type]
+        )
