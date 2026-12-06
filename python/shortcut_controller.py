@@ -6,28 +6,31 @@ import ctypes
 import os
 from ctypes import wintypes
 
-
 # Windows virtual-key codes.
 VK_CONTROL = 0x11
 VK_SHIFT = 0x10
 VK_ESCAPE = 0x1B
 VK_TAB = 0x09
-VK_D = 0x44
+VK_DOWN = 0x28
+VK_UP = 0x26
 VK_E = 0x45
-VK_I = 0x49
+VK_L = 0x4C
 VK_S = 0x53
 VK_LWIN = 0x5B
 
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 
+# Microsoft documents Win+Down as moving the active window down through its
+# minimized/windowed/maximized states; Win+Up moves it toward maximized.
+# See README for the state-dependent behavior of Win+Down.
 SHORTCUT_KEYS = {
     "TASK_VIEW": (VK_LWIN, VK_TAB),
+    "MINIMIZE_ACTIVE": (VK_LWIN, VK_DOWN),
+    "MAXIMIZE_ACTIVE": (VK_LWIN, VK_UP),
     "FILE_EXPLORER": (VK_LWIN, VK_E),
-    "SETTINGS": (VK_LWIN, VK_I),
-    "TASK_MANAGER": (VK_CONTROL, VK_SHIFT, VK_ESCAPE),
     "SNIPPING_TOOL": (VK_LWIN, VK_SHIFT, VK_S),
-    "SHOW_DESKTOP": (VK_LWIN, VK_D),
+    "LOCK_SCREEN": (VK_LWIN, VK_L),
 }
 
 
@@ -74,7 +77,7 @@ class _INPUT(ctypes.Structure):
 
 
 class WindowsShortcutSender:
-    """Send a key chord through user32.SendInput, always attempting key-up."""
+    """Send a chord with SendInput, attempting key-up even after partial input."""
 
     def __init__(self, user32=None):
         if user32 is None:
@@ -99,32 +102,38 @@ class WindowsShortcutSender:
         return events
 
     def send(self, keys) -> None:
-        keys = tuple(int(key) for key in keys)
-        if not keys or any(key < 1 or key > 0xFE for key in keys):
+        try:
+            chord = tuple(int(key) for key in keys)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("keys must be an iterable of virtual-key codes") from exc
+        if not chord or any(key < 1 or key > 0xFE for key in chord):
             raise ValueError("keys must contain valid non-zero virtual-key codes")
-        if len(set(keys)) != len(keys):
+        if len(set(chord)) != len(chord):
             raise ValueError("a shortcut chord cannot contain duplicate keys")
 
-        # Press modifiers/main key in order, then release in reverse order.
-        press = self._events(keys, key_up=False)
-        release = self._events(tuple(reversed(keys)), key_up=True)
+        press = self._events(chord, key_up=False)
+        release = self._events(tuple(reversed(chord)), key_up=True)
         events = (_INPUT * (len(press) + len(release)))()
         for index, event in enumerate(press):
             events[index] = event
         for offset, event in enumerate(release, start=len(press)):
             events[offset] = event
 
-        inserted = int(self._user32.SendInput(
-            len(events), events, ctypes.sizeof(_INPUT)
-        ))
+        inserted = int(self._user32.SendInput(len(events), events, ctypes.sizeof(_INPUT)))
         if inserted != len(events):
-            # A partial SendInput batch could have left a modifier down. Make a
-            # best-effort release for every key, including keys not confirmed
-            # as pressed; key-up on an already-up key is harmless.
-            cleanup = self._events(tuple(reversed(keys)), key_up=True)
-            self._user32.SendInput(len(cleanup), cleanup, ctypes.sizeof(_INPUT))
+            cleanup = self._events(tuple(reversed(chord)), key_up=True)
+            try:
+                released = int(self._user32.SendInput(len(cleanup), cleanup, ctypes.sizeof(_INPUT)))
+            except Exception:
+                released = -1
             error = ctypes.get_last_error() if os.name == "nt" else 0
-            raise OSError(error, f"Windows accepted {inserted}/{len(events)} keyboard events")
+            detail = ""
+            if released != len(cleanup):
+                detail = (
+                    f"; key release also failed ({released}/{len(cleanup)}): "
+                    "a modifier may remain down; tap Ctrl, Shift and Win"
+                )
+            raise OSError(error, f"Windows accepted {inserted}/{len(events)} keyboard events{detail}")
 
 
 class ShortcutController:
@@ -136,10 +145,9 @@ class ShortcutController:
     def execute(self, command: str) -> None:
         try:
             keys = SHORTCUT_KEYS[command]
-        except KeyError as exc:
+        except (KeyError, TypeError) as exc:
             raise ValueError(f"Unsupported shortcut command: {command!r}") from exc
 
         if self._sender is None:
             self._sender = WindowsShortcutSender()
-
         self._sender.send(keys)

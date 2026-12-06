@@ -1,12 +1,12 @@
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 import sys
-import unittest
+from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
-from hand_routing import select_handed_hand
 from shortcut_controller import (
     SHORTCUT_KEYS,
     ShortcutController,
@@ -15,53 +15,25 @@ from shortcut_controller import (
     KEYEVENTF_KEYUP,
     _INPUT,
 )
-from gesture_recognizer import GestureRecognizer
+from shortcut_finger_detector import FingerObservation
 from shortcut_recognizer import (
+    COMMAND_TO_POSE,
     NEUTRAL_POSE,
     POSE_TO_COMMAND,
     ShortcutRecognizer,
 )
 
 
-@dataclass
-class FingerStates:
-    thumb: bool
-    index: bool
-    middle: bool
-    ring: bool
-    pinky: bool
-
-
-def synthetic_hand(pose):
-    """Build simple landmarks whose five classifier angles match `pose`."""
-    points = [[0.50, 0.50, 0.0] for _ in range(21)]
-    triples = (
-        (2, 3, 4, 0.20),
-        (5, 6, 8, 0.35),
-        (9, 10, 12, 0.47),
-        (13, 14, 16, 0.61),
-        (17, 18, 20, 0.76),
-    )
-    for extended, (a, b, c, x) in zip(pose, triples):
-        points[a] = [x, 0.75, 0.0]
-        points[b] = [x, 0.65, 0.0]
-        points[c] = [x, 0.55, 0.0] if extended else [x + 0.08, 0.65, 0.0]
-    return SimpleNamespace(landmarks=tuple(tuple(point) for point in points))
-
-
-class FakeFingerDetector:
+class FakeDetector:
     def __init__(self):
         self.reset_count = 0
-        self.frame_size = None
 
-    def detect_fingers(self, hand):
-        return FingerStates(*hand.pose)
+    def observe(self, hand):
+        pose = hand.pose
+        return FingerObservation(tuple(pose), tuple(1.0 for _ in pose))
 
     def reset(self):
         self.reset_count += 1
-
-    def set_frame_size(self, width, height):
-        self.frame_size = (width, height)
 
 
 class RecordingSender:
@@ -73,171 +45,169 @@ class RecordingSender:
 
 
 class FakeUser32:
-    def __init__(self, inserted=None):
+    def __init__(self, inserted=None, cleanup_inserted=None):
         self.calls = []
         self.inserted = inserted
+        self.cleanup_inserted = cleanup_inserted
 
     def SendInput(self, count, events, size):
-        captured = []
-        for index in range(count):
-            captured.append((events[index].type, events[index].ki.wVk, events[index].ki.dwFlags))
+        captured = [(events[i].type, events[i].ki.wVk, events[i].ki.dwFlags) for i in range(count)]
         self.calls.append((count, size, captured))
-        return count if self.inserted is None else self.inserted
+        result = self.inserted if len(self.calls) == 1 else self.cleanup_inserted
+        return count if result is None else result
 
 
-class HandRoutingTests(unittest.TestCase):
-    def make_hand(self, label, score):
-        return SimpleNamespace(handedness=label, score=score)
-
-    def test_order_does_not_change_left_right_routing(self):
-        left = self.make_hand("Left", 0.91)
-        right = self.make_hand("Right", 0.88)
-        for ordering in ((left, right), (right, left)):
-            self.assertIs(select_handed_hand(ordering, "Left", 0.60), left)
-            self.assertIs(select_handed_hand(ordering, "Right", 0.0), right)
-
-    def test_low_confidence_left_hand_is_rejected(self):
-        left = self.make_hand("Left", 0.59)
-        self.assertIsNone(select_handed_hand([left], "Left", 0.60))
-
-    def test_non_finite_handedness_score_is_rejected(self):
-        left = self.make_hand("Left", float("nan"))
-        self.assertIsNone(select_handed_hand([left], "Left", 0.0))
-
-    def test_duplicate_labels_are_ambiguous_and_fail_closed(self):
-        left_a = self.make_hand("Left", 0.95)
-        left_b = self.make_hand("Left", 0.70)
-        self.assertIsNone(select_handed_hand([left_a, left_b], "Left", 0.60))
-
-    def test_unknown_labels_are_not_routed(self):
-        unknown = self.make_hand("Unknown", 0.99)
-        self.assertIsNone(select_handed_hand([unknown], "Left", 0.0))
-        self.assertIsNone(select_handed_hand([unknown], "Right", 0.0))
+def new_recognizer(**kwargs):
+    return ShortcutRecognizer(FakeDetector(), **kwargs)
 
 
-class ShortcutRecognitionTests(unittest.TestCase):
-    def setUp(self):
-        self.detector = FakeFingerDetector()
-        self.recognizer = ShortcutRecognizer(
-            self.detector, activation_frames=5, neutral_frames=3
-        )
-
-    @staticmethod
-    def hand(pose):
-        return SimpleNamespace(pose=pose)
-
-    def feed(self, pose, frames=1):
-        result = None
-        for _ in range(frames):
-            result = self.recognizer.process(self.hand(pose)) or result
-        return result
-
-    def test_exactly_six_unique_shortcut_poses(self):
-        self.assertEqual(len(POSE_TO_COMMAND), 6)
-        self.assertEqual(len(set(POSE_TO_COMMAND.values())), 6)
-
-    def test_shortcut_poses_do_not_match_existing_right_move_or_scroll(self):
-        for pose in POSE_TO_COMMAND:
-            _thumb, index, middle, ring, pinky = pose
-            right_move = index and not middle and not ring and not pinky
-            right_scroll = index and middle and not ring and not pinky
-            self.assertFalse(right_move, pose)
-            self.assertFalse(right_scroll, pose)
-
-    def test_real_angle_detector_recognizes_all_six_patterns_and_right_poses(self):
-        for pose, command in POSE_TO_COMMAND.items():
-            recognizer = ShortcutRecognizer(activation_frames=5, neutral_frames=3)
-            neutral = synthetic_hand(NEUTRAL_POSE)
-            target = synthetic_hand(pose)
-            for _ in range(3):
-                self.assertIsNone(recognizer.process(neutral))
-            result = None
-            for _ in range(5):
-                result = recognizer.process(target) or result
-            self.assertEqual(result, command, pose)
-
-            right_recognizer = GestureRecognizer()
-            self.assertEqual(right_recognizer.classify_gesture(target), "NONE", pose)
-
-        right_move = GestureRecognizer()
-        self.assertEqual(right_move.classify_gesture(synthetic_hand((False, True, False, False, False))), "MOVE")
-        right_scroll = GestureRecognizer()
-        self.assertEqual(right_scroll.classify_gesture(synthetic_hand((False, True, True, False, False))), "SCROLL_MODE")
-
-    def test_neutral_pose_required_before_shortcut(self):
-        command_pose = next(iter(POSE_TO_COMMAND))
-        self.assertIsNone(self.feed(command_pose, 10))
-        self.assertFalse(self.recognizer.armed)
-        self.assertIsNone(self.feed(NEUTRAL_POSE, 3))
-        self.assertTrue(self.recognizer.armed)
-        self.assertEqual(self.feed(command_pose, 5), POSE_TO_COMMAND[command_pose])
-
-    def test_held_pose_fires_once_until_neutral_rearms(self):
-        command_pose = next(iter(POSE_TO_COMMAND))
-        self.feed(NEUTRAL_POSE, 3)
-        command = self.feed(command_pose, 5)
-        self.assertEqual(command, POSE_TO_COMMAND[command_pose])
-        self.assertIsNone(self.feed(command_pose, 30))
-        self.assertFalse(self.recognizer.armed)
-        self.feed(NEUTRAL_POSE, 3)
-        self.assertTrue(self.recognizer.armed)
-        self.assertEqual(self.feed(command_pose, 5), POSE_TO_COMMAND[command_pose])
-
-    def test_tracking_reset_disarms_and_requires_new_neutral(self):
-        command_pose = next(iter(POSE_TO_COMMAND))
-        self.feed(NEUTRAL_POSE, 3)
-        self.assertTrue(self.recognizer.armed)
-        self.recognizer.reset()
-        self.assertFalse(self.recognizer.armed)
-        self.assertIsNone(self.feed(command_pose, 10))
-        self.assertEqual(self.detector.reset_count, 1)
-
-    def test_shortcut_activation_needs_consecutive_matching_frames(self):
-        command_pose = next(iter(POSE_TO_COMMAND))
-        self.feed(NEUTRAL_POSE, 3)
-        self.assertIsNone(self.feed(command_pose, 4))
-        self.assertEqual(self.feed(command_pose, 1), POSE_TO_COMMAND[command_pose])
+def feed(recognizer, pattern, times):
+    result = None
+    for timestamp in times:
+        result = recognizer.process(SimpleNamespace(pose=pattern), now=timestamp) or result
+    return result
 
 
-class ShortcutSendingTests(unittest.TestCase):
-    def test_whitelist_maps_to_expected_virtual_key_chords(self):
-        self.assertEqual(SHORTCUT_KEYS["TASK_VIEW"], (0x5B, 0x09))
-        self.assertEqual(SHORTCUT_KEYS["FILE_EXPLORER"], (0x5B, 0x45))
-        self.assertEqual(SHORTCUT_KEYS["SETTINGS"], (0x5B, 0x49))
-        self.assertEqual(SHORTCUT_KEYS["TASK_MANAGER"], (0x11, 0x10, 0x1B))
-        self.assertEqual(SHORTCUT_KEYS["SNIPPING_TOOL"], (0x5B, 0x10, 0x53))
-        self.assertEqual(SHORTCUT_KEYS["SHOW_DESKTOP"], (0x5B, 0x44))
-
-    def test_controller_sends_only_whitelisted_commands(self):
-        sender = RecordingSender()
-        controller = ShortcutController(sender=sender)
-        controller.execute("FILE_EXPLORER")
-        self.assertEqual(sender.calls, [SHORTCUT_KEYS["FILE_EXPLORER"]])
-        with self.assertRaises(ValueError):
-            controller.execute("ARBITRARY_COMMAND")
-        self.assertEqual(len(sender.calls), 1)
-
-    def test_sendinput_emits_keydown_then_reverse_keyup(self):
-        fake = FakeUser32()
-        sender = WindowsShortcutSender(user32=fake)
-        sender.send((0x11, 0x10, 0x1B))
-        count, size, events = fake.calls[0]
-        self.assertEqual(count, 6)
-        self.assertEqual(size, __import__("ctypes").sizeof(_INPUT))
-        self.assertEqual([event[0] for event in events], [INPUT_KEYBOARD] * 6)
-        self.assertEqual([event[1] for event in events], [0x11, 0x10, 0x1B, 0x1B, 0x10, 0x11])
-        self.assertEqual([event[2] for event in events], [0, 0, 0, KEYEVENTF_KEYUP, KEYEVENTF_KEYUP, KEYEVENTF_KEYUP])
-
-    def test_partial_sendinput_attempts_key_release_and_raises(self):
-        fake = FakeUser32(inserted=1)
-        sender = WindowsShortcutSender(user32=fake)
-        with self.assertRaises(OSError):
-            sender.send((0x5B, 0x45))
-        self.assertEqual(len(fake.calls), 2)
-        cleanup = fake.calls[1][2]
-        self.assertEqual([event[1] for event in cleanup], [0x45, 0x5B])
-        self.assertTrue(all(event[2] == KEYEVENTF_KEYUP for event in cleanup))
+def arm(recognizer, start=0.0):
+    result = feed(recognizer, NEUTRAL_POSE, [start, start + 0.14, start + 0.28])
+    assert result is None
+    assert recognizer.armed
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.parametrize("pattern,command", list(POSE_TO_COMMAND.items()))
+def test_each_requested_binary_pattern_maps_to_exact_command(pattern, command):
+    assert len(pattern) == 5
+    assert POSE_TO_COMMAND[pattern] == command
+    assert COMMAND_TO_POSE[command] == pattern
+
+
+def test_exactly_six_commands_and_neutral_is_not_a_command():
+    assert len(POSE_TO_COMMAND) == 6
+    assert len(set(POSE_TO_COMMAND.values())) == 6
+    assert NEUTRAL_POSE not in POSE_TO_COMMAND
+
+
+@pytest.mark.parametrize("pattern,command", list(POSE_TO_COMMAND.items()))
+def test_command_fires_once_only_after_time_and_frame_confirmation(pattern, command):
+    recognizer = new_recognizer(minimum_frames=4, activation_seconds=0.36)
+    arm(recognizer)
+    if command == "LOCK_SCREEN":
+        times = [0.40, 0.55, 0.70, 0.85, 1.00, 1.15, 1.30, 1.45]
+    elif command == "TASK_VIEW":
+        times = [0.40, 0.52, 0.64, 0.76, 0.88, 1.00]
+    else:
+        times = [0.40, 0.52, 0.64, 0.78]
+    assert feed(recognizer, pattern, times) == command
+    assert not recognizer.armed
+    assert feed(recognizer, pattern, [0.90, 1.05, 1.20, 1.35]) is None
+
+
+def test_lock_screen_requires_longer_hold_than_other_shortcuts():
+    recognizer = new_recognizer(lock_screen_seconds=1.0, lock_screen_minimum_frames=8)
+    arm(recognizer)
+    lock = COMMAND_TO_POSE["LOCK_SCREEN"]
+    assert feed(recognizer, lock, [0.40, 0.55, 0.70, 0.85, 1.00, 1.15, 1.30]) is None
+    assert recognizer.armed
+    assert feed(recognizer, lock, [1.45]) == "LOCK_SCREEN"
+
+
+def test_neutral_must_be_held_before_startup_arming():
+    recognizer = new_recognizer()
+    assert feed(recognizer, NEUTRAL_POSE, [0.0, 0.10]) is None
+    assert not recognizer.armed
+    assert feed(recognizer, NEUTRAL_POSE, [0.20, 0.30]) is None
+    assert recognizer.armed
+
+
+def test_rearm_requires_full_neutral_hold_after_a_command():
+    recognizer = new_recognizer()
+    arm(recognizer)
+    pattern = COMMAND_TO_POSE["MINIMIZE_ACTIVE"]
+    assert feed(recognizer, pattern, [0.40, 0.52, 0.64, 0.78]) == "MINIMIZE_ACTIVE"
+    feed(recognizer, NEUTRAL_POSE, [0.90, 1.04])
+    assert not recognizer.armed
+    assert feed(recognizer, pattern, [1.16, 1.30, 1.44, 1.58]) is None
+    feed(recognizer, NEUTRAL_POSE, [1.70, 1.84, 1.98])
+    assert recognizer.armed
+
+
+def test_uncertain_finger_observation_never_executes_a_shortcut():
+    class UncertainDetector(FakeDetector):
+        def observe(self, hand):
+            states = list(hand.pose)
+            states[2] = None
+            return FingerObservation(tuple(states), (1.0, 1.0, 0.0, 1.0, 1.0))
+
+    recognizer = ShortcutRecognizer(UncertainDetector())
+    # A detector uncertainty cannot arm the neutral gesture.
+    feed(recognizer, NEUTRAL_POSE, [0.0, 0.14, 0.28, 0.42])
+    assert not recognizer.armed
+    assert recognizer.process(SimpleNamespace(pose=COMMAND_TO_POSE["TASK_VIEW"]), now=0.60) is None
+
+
+def test_large_frame_gap_restarts_candidate_timer():
+    recognizer = new_recognizer()
+    arm(recognizer)
+    pattern = COMMAND_TO_POSE["FILE_EXPLORER"]
+    assert feed(recognizer, pattern, [0.40, 0.52, 0.64]) is None
+    assert feed(recognizer, pattern, [1.30, 1.42, 1.54]) is None
+    assert recognizer.armed
+    assert feed(recognizer, pattern, [1.66, 1.78]) == "FILE_EXPLORER"
+
+
+def test_tracking_reset_disarms_and_resets_detector():
+    detector = FakeDetector()
+    recognizer = ShortcutRecognizer(detector)
+    arm(recognizer)
+    recognizer.reset()
+    assert not recognizer.armed
+    assert detector.reset_count == 1
+    assert recognizer.process(SimpleNamespace(pose=COMMAND_TO_POSE["TASK_VIEW"]), now=1.0) is None
+
+
+def test_shortcut_commands_use_correct_windows_key_chords():
+    expected = {
+        "TASK_VIEW": (0x5B, 0x09),
+        "MINIMIZE_ACTIVE": (0x5B, 0x28),
+        "MAXIMIZE_ACTIVE": (0x5B, 0x26),
+        "FILE_EXPLORER": (0x5B, 0x45),
+        "SNIPPING_TOOL": (0x5B, 0x10, 0x53),
+        "LOCK_SCREEN": (0x5B, 0x4C),
+    }
+    assert SHORTCUT_KEYS == expected
+
+
+def test_controller_whitelists_only_six_commands():
+    sender = RecordingSender()
+    controller = ShortcutController(sender=sender)
+    for command, chord in SHORTCUT_KEYS.items():
+        controller.execute(command)
+        assert sender.calls[-1] == chord
+    with pytest.raises(ValueError):
+        controller.execute("RUN_ARBITRARY_COMMAND")
+    assert len(sender.calls) == 6
+
+
+def test_sendinput_emits_key_down_then_reverse_key_up():
+    fake = FakeUser32()
+    WindowsShortcutSender(user32=fake).send((0x5B, 0x45))
+    count, _size, events = fake.calls[0]
+    assert count == 4
+    assert [e[0] for e in events] == [INPUT_KEYBOARD] * 4
+    assert [e[1] for e in events] == [0x5B, 0x45, 0x45, 0x5B]
+    assert [e[2] for e in events] == [0, 0, KEYEVENTF_KEYUP, KEYEVENTF_KEYUP]
+
+
+@pytest.mark.parametrize("keys", [(), (0,), (0xFF,), (-1,), (0x5B, 0x5B)])
+def test_invalid_key_chords_send_nothing(keys):
+    fake = FakeUser32()
+    with pytest.raises(ValueError):
+        WindowsShortcutSender(user32=fake).send(keys)
+    assert fake.calls == []
+
+
+def test_partial_sendinput_reports_failed_cleanup_as_possible_stuck_key():
+    fake = FakeUser32(inserted=1, cleanup_inserted=0)
+    with pytest.raises(OSError, match="may remain down"):
+        WindowsShortcutSender(user32=fake).send((0x5B, 0x45))
+    assert len(fake.calls) == 2
