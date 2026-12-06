@@ -509,12 +509,9 @@ class PointerController:
         gesture = result.gesture
         scroll_direction = "NONE"
 
-        # One action owns the hand at a time. If a left pinch/drag or right
-        # pinch was already active when SCROLL_MODE appears, finish that action
-        # first; do not cancel it and start scrolling in the same frame.
-        pointing_action_active = self.pinching or self.dragging or self.right_pinching
-
-        if gesture == "SCROLL_MODE" and not pointing_action_active:
+        # Scroll mode takes ownership immediately, ending any active
+        # pinch/drag/right-pinch before scrolling can begin.
+        if gesture == "SCROLL_MODE":
             self._leave_pointing()
             # A refused drag release must be confirmed before another action
             # (including scrolling) is allowed to begin.
@@ -524,11 +521,6 @@ class PointerController:
                 self._scroll_acc = 0.0
                 self._last_scroll_dir = "NONE"
         else:
-            # While a click/drag owns the hand, suppress scrolling and keep
-            # servicing its pinch detector until it finishes. Conversely,
-            # _leave_pointing() puts both pinch detectors behind their neutral
-            # gates while scroll mode is active, so a held pinch cannot fire
-            # when scrolling ends.
             self._scroll_acc = 0.0
             self._last_scroll_dir = "NONE"
             # Who owned the hand when this frame began keeps it all frame long:

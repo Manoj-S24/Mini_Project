@@ -27,6 +27,9 @@ from cursor_filter import load_engine
 from diagnostics import DiagnosticsState, draw_overlay
 from gesture_recognizer import GestureRecognizer
 from hand_tracker import HandTracker, hand_is_plausible, select_hand
+from hand_routing import select_handed_hand
+from shortcut_controller import ShortcutController
+from shortcut_recognizer import ShortcutRecognizer
 from pointer_controller import PointerConfig, PointerController
 from trace_log import FrameTrace, TracingMouse
 from watchdog import Watchdog
@@ -53,6 +56,10 @@ WATCHDOG_DEFAULT_SECONDS = 1.0
 FILTER_MIN_CUTOFF = 1.2
 FILTER_BETA = 15.0
 FILTER_D_CUTOFF = 1.0
+
+# Separate confidence gate for shortcut execution only. The existing right-
+# hand pointer continues to use PointerConfig.min_hand_score unchanged.
+SHORTCUT_MIN_HAND_SCORE = 0.60
 
 
 def draw_text(frame, text, origin, scale, color):
@@ -162,7 +169,8 @@ def open_camera(index=None):
 
 def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
              clock=time.perf_counter, sleep=time.sleep, max_frames=None,
-             diagnostics=None, elevation_check=None, trace=None) -> None:
+             diagnostics=None, elevation_check=None, trace=None,
+             shortcut_recognizer=None, shortcut_controller=None) -> None:
     """The real-time loop. All collaborators are injected so it can be tested.
 
     trace -- optional FrameTrace; gets one row per processed frame.
@@ -203,6 +211,8 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             rebase_scroll(recognizer)
             if status.tracking_lost:
                 recognizer.reset()
+            if shortcut_recognizer is not None:
+                shortcut_recognizer.reset()
             if trace is not None:
                 trace.record_no_frame(
                     now, status, diag, controller, proc_ms=(clock() - now) * 1000.0
@@ -216,6 +226,8 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         if (frame_w, frame_h) != frame_size:
             frame_size = (frame_w, frame_h)
             recognizer.set_frame_size(frame_w, frame_h)
+            if shortcut_recognizer is not None:
+                shortcut_recognizer.set_frame_size(frame_w, frame_h)
 
         dt = max(now - previous, 1e-6)
         previous = now
@@ -224,7 +236,29 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         # Malformed hands are dropped before anything draws or reads them.
         hands = [h for h in tracker.process(frame) if hand_is_plausible(h)]
         tracker.draw(frame, hands)
-        hand = usable_hand(hands, controller.cfg.min_hand_score)
+        # Route by the MediaPipe handedness label. Never fall back to the
+        # left hand when the right hand is absent. Duplicate labels are
+        # treated as ambiguous by select_handed_hand().
+        hand = select_handed_hand(
+            hands, "Right", controller.cfg.min_hand_score
+        )
+        left_hand = select_handed_hand(
+            hands, "Left", SHORTCUT_MIN_HAND_SCORE
+        )
+
+        # The left shortcut recognizer/controller is independent of the
+        # right-hand mouse recognizer/controller. Pausing the pointer also
+        # disarms shortcuts until a fresh neutral pose is shown.
+        if shortcut_recognizer is not None and shortcut_controller is not None:
+            if left_hand is None or controller.paused:
+                shortcut_recognizer.reset()
+            else:
+                command = shortcut_recognizer.process(left_hand)
+                if command is not None:
+                    try:
+                        shortcut_controller.execute(command)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        shortcut_recognizer.status = f"SHORTCUT FAILED: {error}"
 
         fist = False
         stable = ""
@@ -303,6 +337,12 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             draw_text(frame, f"Cursor: {status.cursor}", (20, 170), 0.6, (255, 0, 0))
         if status.tip is not None:
             draw_text(frame, f"Tip: ({status.tip[0]:.2f}, {status.tip[1]:.2f})", (20, 200), 0.6, (255, 0, 0))
+        if shortcut_recognizer is not None:
+            left_status = (
+                shortcut_recognizer.status if left_hand is not None and not controller.paused
+                else "NO LEFT HAND / PAUSED"
+            )
+            draw_text(frame, f"Left shortcut: {left_status}", (20, 230), 0.55, (255, 200, 0))
 
         draw_text(frame, f"FPS: {fps:.1f}", (10, 30), 0.7, (0, 255, 0))
         draw_text(frame, f"Hands detected: {len(hands)}", (10, 60), 0.7, (0, 255, 0))
@@ -443,9 +483,11 @@ def main(argv=None) -> int:
 
     try:
         camera = open_camera(args.camera)
-        tracker = HandTracker(max_hands=1, mirrored=True)
+        tracker = HandTracker(max_hands=2, mirrored=False)
         recognizer = GestureRecognizer()
         controller = PointerController(mouse, engine, screen, config)
+        shortcut_recognizer = ShortcutRecognizer()
+        shortcut_controller = ShortcutController()
         watchdog = make_watchdog(controller, watchdog_seconds)
         if watchdog is not None:
             watchdog.start()
@@ -460,9 +502,16 @@ def main(argv=None) -> int:
             f"hold {config.hold_threshold:.2f} s, "
             f"fist override {config.fist_override_ratio:.2f}"
         )
+        print(
+            "Two-hand mode: Right hand = mouse; Left hand = shortcuts. "
+            f"Left-hand label confidence minimum = {SHORTCUT_MIN_HAND_SCORE:.2f}. "
+            "Show an open palm to arm shortcuts; open palm again after each action."
+        )
         run_loop(
             camera, tracker, recognizer, controller, Hotkeys(), cv2_show,
             elevation_check=foreground_is_elevated, trace=trace,
+            shortcut_recognizer=shortcut_recognizer,
+            shortcut_controller=shortcut_controller,
         )
 
     except KeyboardInterrupt:
