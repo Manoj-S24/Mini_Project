@@ -34,6 +34,9 @@ TASK_VIEW_MINIMUM_FRAMES = 6
 DEFAULT_NEUTRAL_FRAMES = 3
 LOCK_SCREEN_MINIMUM_FRAMES = 8
 DEFAULT_MAX_FRAME_GAP_SECONDS = 0.50
+# Consecutive uncertain frames tolerated before a pending candidate is dropped.
+# Tolerated frames never count towards the hold and never fire a command.
+DEFAULT_UNCERTAIN_TOLERANCE_FRAMES = 2
 
 
 class ShortcutRecognizer:
@@ -55,6 +58,7 @@ class ShortcutRecognizer:
         lock_screen_seconds: float = LOCK_SCREEN_HOLD_SECONDS,
         lock_screen_minimum_frames: int = LOCK_SCREEN_MINIMUM_FRAMES,
         max_frame_gap_seconds: float = DEFAULT_MAX_FRAME_GAP_SECONDS,
+        uncertain_tolerance_frames: int = DEFAULT_UNCERTAIN_TOLERANCE_FRAMES,
         clock=time.monotonic,
     ) -> None:
         for name, value in (
@@ -72,6 +76,8 @@ class ShortcutRecognizer:
         ):
             if not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be an integer >= 1")
+        if not isinstance(uncertain_tolerance_frames, int) or uncertain_tolerance_frames < 0:
+            raise ValueError("uncertain_tolerance_frames must be an integer >= 0")
 
         self._detector = finger_detector if finger_detector is not None else ShortcutFingerDetector()
         self.activation_seconds = float(activation_seconds)
@@ -81,7 +87,10 @@ class ShortcutRecognizer:
         self.lock_screen_seconds = float(lock_screen_seconds)
         self.lock_screen_minimum_frames = lock_screen_minimum_frames
         self.max_frame_gap_seconds = float(max_frame_gap_seconds)
+        self.uncertain_tolerance_frames = uncertain_tolerance_frames
         self._clock = clock
+        self._uncertain_run = 0
+        self.last_observation: FingerObservation | None = None
 
         self._candidate: tuple[bool, ...] | None = None
         self._candidate_count = 0
@@ -104,6 +113,7 @@ class ShortcutRecognizer:
         self._candidate = None
         self._candidate_count = 0
         self._candidate_since = None
+        self._uncertain_run = 0
 
     def _read_pose(self, hand) -> tuple[bool, ...] | None:
         observer = getattr(self._detector, "observe", None)
@@ -111,6 +121,7 @@ class ShortcutRecognizer:
             observation = observer(hand)
             if not isinstance(observation, FingerObservation):
                 raise TypeError("detector.observe() must return FingerObservation")
+            self.last_observation = observation
             return observation.pose
 
         # Compatibility for existing fake/test detectors implementing the old
@@ -118,6 +129,7 @@ class ShortcutRecognizer:
         detect = getattr(self._detector, "detect_fingers", None)
         if detect is None:
             raise TypeError("finger detector must implement observe() or detect_fingers()")
+        self.last_observation = None
         fingers = detect(hand)
         values = tuple(getattr(fingers, name) for name in ("thumb", "index", "middle", "ring", "pinky"))
         if any(value is None for value in values):
@@ -152,9 +164,21 @@ class ShortcutRecognizer:
 
         pose = self._read_pose(hand)
         if pose is None:
+            observation = self.last_observation
+            detail = observation.describe_uncertainty() if observation is not None else ""
+            suffix = f": {detail}" if detail else ""
+            # Bounded tolerance: a short uncertain run keeps the pending
+            # candidate (it is not counted and cannot fire); a longer run
+            # clears it, as before.
+            if self._candidate is not None and self._uncertain_run < self.uncertain_tolerance_frames:
+                self._uncertain_run += 1
+                self.status = f"HOLD STEADY{suffix}"
+                return None
             self._clear_candidate()
-            self.status = "UNCERTAIN - HOLD HAND STEADY" if self._armed else "SHOW CLEAR OPEN PALM TO ARM"
+            base = "UNCERTAIN - HOLD HAND STEADY" if self._armed else "SHOW CLEAR OPEN PALM TO ARM"
+            self.status = base + suffix
             return None
+        self._uncertain_run = 0
 
         count = self._observe(pose, timestamp)
         assert self._candidate_since is not None

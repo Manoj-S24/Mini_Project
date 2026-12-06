@@ -25,8 +25,8 @@ def synthetic_hand(pattern):
     points[1] = [0.40, 0.50, 0.0]
     points[2] = [0.30, 0.45, 0.0]
     if pattern[0] == "1":
-        points[3] = [0.18, 0.45, 0.0]
-        points[4] = [0.05, 0.45, 0.0]
+        points[3] = [0.14, 0.35, 0.0]
+        points[4] = [0.03, 0.22, 0.0]      # spread ~1.07 palm widths, like a real open thumb
     else:
         points[3] = [0.33, 0.53, 0.0]
         points[4] = [0.37, 0.56, 0.0]

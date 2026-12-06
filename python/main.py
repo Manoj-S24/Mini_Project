@@ -30,6 +30,7 @@ from hand_tracker import HandTracker, hand_is_plausible, select_hand
 from hand_routing import select_handed_hand
 from shortcut_controller import ShortcutController
 from shortcut_recognizer import ShortcutRecognizer
+from shortcut_trace import ShortcutTrace
 from pointer_controller import PointerConfig, PointerController
 from trace_log import FrameTrace, TracingMouse
 from watchdog import Watchdog
@@ -60,6 +61,20 @@ FILTER_D_CUTOFF = 1.0
 # Separate confidence gate for shortcut execution only. The existing right-
 # hand pointer continues to use PointerConfig.min_hand_score unchanged.
 SHORTCUT_MIN_HAND_SCORE = 0.60
+SHORTCUT_FAILURE_SHOWN_FOR = 4.0   # seconds the overlay keeps "SHORTCUT FAILED"
+
+# MediaPipe labels hands assuming a selfie-MIRRORED image ("If it is not the case,
+# please swap the handedness output in the application" - MediaPipe hands.md).
+# camera.py flips every frame (cv2.flip, capture thread), so the tracker already
+# receives a mirrored image and its labels are the physical hands: HandTracker
+# must be built with mirrored=True ("as-is"). Commit f110c0a changed this to
+# mirrored=False, which swaps the labels: the physical LEFT hand then drives the
+# mouse and the physical RIGHT hand drives the shortcuts. Default is therefore
+# "as-is". Check on the camera window: only your right hand shown must be
+# labelled "Right"; if not, run with --hand-labels swap. The value is
+# HandTracker(mirrored=...).
+HAND_LABEL_MODES = {"swap": False, "as-is": True}
+DEFAULT_HAND_LABELS = "as-is"
 
 
 def draw_text(frame, text, origin, scale, color):
@@ -170,10 +185,13 @@ def open_camera(index=None):
 def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
              clock=time.perf_counter, sleep=time.sleep, max_frames=None,
              diagnostics=None, elevation_check=None, trace=None,
-             shortcut_recognizer=None, shortcut_controller=None) -> None:
+             shortcut_recognizer=None, shortcut_controller=None,
+             hand_label_mode="", shortcut_trace=None) -> None:
     """The real-time loop. All collaborators are injected so it can be tested.
 
     trace -- optional FrameTrace; gets one row per processed frame.
+    hand_label_mode -- shown on screen so a calibration photo names the convention.
+    shortcut_trace -- optional ShortcutTrace; one row per frame for the left hand.
     """
     frame_size = (0, 0)
     fps = 0.0
@@ -186,6 +204,8 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
     rejected_until = 0.0
     watchdog_seen = 0
     watchdog_until = 0.0
+    shortcut_note = None
+    shortcut_note_until = 0.0
 
     while max_frames is None or iterations < max_frames:
         iterations += 1
@@ -250,6 +270,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         # right-hand mouse recognizer/controller. Pausing the pointer also
         # disarms shortcuts until a fresh neutral pose is shown.
         if shortcut_recognizer is not None and shortcut_controller is not None:
+            command = None
             if left_hand is None or controller.paused:
                 shortcut_recognizer.reset()
             else:
@@ -257,8 +278,15 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
                 if command is not None:
                     try:
                         shortcut_controller.execute(command)
-                    except (OSError, RuntimeError, ValueError) as error:
-                        shortcut_recognizer.status = f"SHORTCUT FAILED: {error}"
+                    except Exception as error:   # the keyboard must never stop the mouse
+                        shortcut_note = f"SHORTCUT FAILED: {error}"[:70]
+                        shortcut_note_until = now + SHORTCUT_FAILURE_SHOWN_FOR
+                        shortcut_recognizer.status = shortcut_note
+            if shortcut_trace is not None:
+                shortcut_trace.record(
+                    now, hands, left_hand is not None and not controller.paused,
+                    controller.paused, shortcut_recognizer, command,
+                )
 
         fist = False
         stable = ""
@@ -342,10 +370,14 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
                 shortcut_recognizer.status if left_hand is not None and not controller.paused
                 else "NO LEFT HAND / PAUSED"
             )
+            if shortcut_note is not None and now < shortcut_note_until:
+                left_status = shortcut_note     # the next frame would overwrite it
             draw_text(frame, f"Left shortcut: {left_status}", (20, 230), 0.55, (255, 200, 0))
 
         draw_text(frame, f"FPS: {fps:.1f}", (10, 30), 0.7, (0, 255, 0))
         draw_text(frame, f"Hands detected: {len(hands)}", (10, 60), 0.7, (0, 255, 0))
+        if hand_label_mode:
+            draw_text(frame, f"Hand labels: {hand_label_mode}", (10, 82), 0.5, (0, 255, 0))
 
         draw_overlay(frame, diag)
 
@@ -408,9 +440,20 @@ def build_parser() -> argparse.ArgumentParser:
              "the old behaviour was 0.6)",
     )
     parser.add_argument(
+        "--hand-labels", choices=tuple(HAND_LABEL_MODES), default=DEFAULT_HAND_LABELS,
+        help="how MediaPipe's Left/Right labels map to your physical hands "
+             "(default: %(default)s). If your right hand is labelled Left on the "
+             "camera window, use the other value",
+    )
+    parser.add_argument(
         "--trace", metavar="FILE", default=None,
         help="write every frame's gesture state and every mouse event to this CSV file "
              "(to find out why a click did not work)",
+    )
+    parser.add_argument(
+        "--shortcut-trace", metavar="FILE", default=None,
+        help="write one row per frame for the LEFT hand (hands seen, routing, "
+             "per-finger state, confidence, angle and reach) to this CSV file",
     )
     return parser
 
@@ -478,12 +521,23 @@ def main(argv=None) -> int:
             return 2
         print(f"Trace: writing every frame to {args.trace}")
 
+    shortcut_trace = None
+    if args.shortcut_trace:
+        try:
+            shortcut_trace = ShortcutTrace(args.shortcut_trace)
+        except OSError as error:
+            print(f"Cannot write the shortcut trace file: {error}")
+            if trace is not None:
+                trace.close()
+            return 2
+        print(f"Shortcut trace: writing every frame to {args.shortcut_trace}")
+
     camera = tracker = controller = watchdog = None
     exit_code = 0
 
     try:
         camera = open_camera(args.camera)
-        tracker = HandTracker(max_hands=2, mirrored=False)
+        tracker = HandTracker(max_hands=2, mirrored=HAND_LABEL_MODES[args.hand_labels])
         recognizer = GestureRecognizer()
         controller = PointerController(mouse, engine, screen, config)
         shortcut_recognizer = ShortcutRecognizer()
@@ -503,6 +557,9 @@ def main(argv=None) -> int:
             f"fist override {config.fist_override_ratio:.2f}"
         )
         print(
+            f"Hand labels: {args.hand_labels} (physical right hand must show as 'Right'; "
+            "if not, restart with --hand-labels "
+            f"{'as-is' if args.hand_labels == 'swap' else 'swap'}). "
             "Two-hand mode: Right hand = mouse; Left hand = shortcuts. "
             f"Left-hand label confidence minimum = {SHORTCUT_MIN_HAND_SCORE:.2f}. "
             "Show an open palm to arm shortcuts; open palm again after each action."
@@ -512,6 +569,8 @@ def main(argv=None) -> int:
             elevation_check=foreground_is_elevated, trace=trace,
             shortcut_recognizer=shortcut_recognizer,
             shortcut_controller=shortcut_controller,
+            hand_label_mode=args.hand_labels,
+            shortcut_trace=shortcut_trace,
         )
 
     except KeyboardInterrupt:
@@ -532,6 +591,8 @@ def main(argv=None) -> int:
             controller.release_all()
         if trace is not None:
             trace.close()
+        if shortcut_trace is not None:
+            shortcut_trace.close()
         if tracker is not None:
             tracker.close()
         if camera is not None:

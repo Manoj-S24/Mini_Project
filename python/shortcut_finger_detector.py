@@ -27,6 +27,33 @@ class FingerObservation:
 
     states: tuple[FingerState, FingerState, FingerState, FingerState, FingerState]
     confidence: tuple[float, float, float, float, float]
+    # Optional diagnostics. Defaults keep two-argument construction valid.
+    # reasons: EXTENDED, FOLDED or AMBIGUOUS per finger.
+    # measures: (angle_degrees, normalised_reach_or_spread) per finger.
+    reasons: tuple[str, ...] = ("", "", "", "", "")
+    measures: tuple[tuple[float, float] | None, ...] = (None,) * 5
+
+    @property
+    def uncertain_fingers(self) -> tuple[str, ...]:
+        """Names of fingers with no state or confidence below the minimum."""
+        return tuple(
+            name
+            for name, state, score in zip(FINGER_NAMES, self.states, self.confidence)
+            if state is None or score < MIN_FINGER_CONFIDENCE
+        )
+
+    def describe_uncertainty(self) -> str:
+        """Short text naming each uncertain finger with its measurements."""
+        parts = []
+        for index, name in enumerate(FINGER_NAMES):
+            if name not in self.uncertain_fingers:
+                continue
+            measured = self.measures[index] if index < len(self.measures) else None
+            if measured is None:
+                parts.append(name)
+            else:
+                parts.append(f"{name} {measured[0]:.0f}deg/{measured[1]:.2f}")
+        return ", ".join(parts)
 
     @property
     def is_certain(self) -> bool:
@@ -56,6 +83,15 @@ _LONG_FINGERS = {
     "ring": (13, 14, 16),
     "pinky": (17, 18, 20),
 }
+
+
+# Extension-reach scale relative to the middle finger. Anthropometric means
+# (PMC3588620 table 2, non-athletes): index 18.72, middle 19.33, ring 18.30,
+# little 15.87 -> 0.97, 1.00, 0.95, 0.82. The little finger is about 18 %
+# shorter, so a fully extended pinky cannot reach the middle finger's
+# threshold. Only the extend-reach threshold is scaled; fold thresholds and
+# angle thresholds are unchanged.
+_REACH_SCALE = {"index": 0.97, "middle": 1.0, "ring": 0.95, "pinky": 0.82}
 
 
 def _clamp01(value: float) -> float:
@@ -165,18 +201,19 @@ class ShortcutFingerDetector:
     ) -> tuple[FingerState, float]:
 
         previous = self._previous[name]
+        scale = _REACH_SCALE[name]
 
         # Select the same thresholds used for state classification.
         if previous is True:
-            extend_angle, extend_reach = 147.0, 0.62
+            extend_angle, extend_reach = 147.0, 0.62 * scale
             fold_angle, fold_reach = 124.0, 0.46
 
         elif previous is False:
-            extend_angle, extend_reach = 163.0, 0.80
+            extend_angle, extend_reach = 163.0, 0.80 * scale
             fold_angle, fold_reach = 140.0, 0.55
 
         else:
-            extend_angle, extend_reach = 158.0, 0.72
+            extend_angle, extend_reach = 158.0, 0.72 * scale
             fold_angle, fold_reach = 132.0, 0.50
 
         # Extended: both angle and reach must pass.
@@ -227,79 +264,33 @@ class ShortcutFingerDetector:
         angle: float,
         spread: float,
     ) -> tuple[FingerState, float]:
+        """Classify the thumb from its spread only; the IP angle is recorded
+        for diagnostics but does not decide.
 
+        Measured on 6,305 real left-hand frames (left.csv, 2026-12-06) the IP
+        angle does not separate the classes: median 170 deg when folded and
+        164 deg when extended. Spread (thumb tip to index MCP / palm width) is
+        bimodal: folded median 0.42, extended median 1.09. The previous
+        thresholds (fold <= 0.46, extend >= 0.70 and angle >= 151) left the
+        natural folded range 0.46-0.70 uncertain, so the thumb was uncertain in
+        45 % of frames. Replaying those frames with the thresholds below leaves
+        6 % uncertain.
+        """
         previous = self._previous["thumb"]
 
         if previous is True:
-            extend_angle, extend_spread = 140.0, 0.62
-            fold_spread = 0.40
-            fold_angle, combined_fold_spread = 116.0, 0.58
-
+            fold_spread, extend_spread = 0.60, 0.75
         elif previous is False:
-            extend_angle, extend_spread = 158.0, 0.78
-            fold_spread = 0.52
-            fold_angle, combined_fold_spread = 135.0, 0.68
-
+            fold_spread, extend_spread = 0.75, 0.95
         else:
-            extend_angle, extend_spread = 151.0, 0.70
-            fold_spread = 0.46
-            fold_angle, combined_fold_spread = 126.0, 0.64
+            fold_spread, extend_spread = 0.68, 0.85
 
-        # Extended: both angle and spread must pass.
-        if angle >= extend_angle and spread >= extend_spread:
+        if spread >= extend_spread:
             state = True
-
-            angle_confidence = _margin_confidence(
-                angle - extend_angle, 30.0
-            )
-            spread_confidence = _margin_confidence(
-                spread - extend_spread, 0.30
-            )
-
-            confidence = min(
-                angle_confidence,
-                spread_confidence,
-            )
-
-        # Folded: either a close thumb spread or a combined angle/spread test.
-        elif (
-            spread <= fold_spread
-            or (
-                angle <= fold_angle
-                and spread <= combined_fold_spread
-            )
-        ):
+            confidence = _margin_confidence(spread - extend_spread, 0.30)
+        elif spread <= fold_spread:
             state = False
-
-            spread_confidence = (
-                _margin_confidence(fold_spread - spread, 0.25)
-                if spread <= fold_spread
-                else 0.0
-            )
-
-            combined_confidence = 0.0
-
-            if (
-                angle <= fold_angle
-                and spread <= combined_fold_spread
-            ):
-                angle_confidence = _margin_confidence(
-                    fold_angle - angle, 30.0
-                )
-                combined_spread_confidence = _margin_confidence(
-                    combined_fold_spread - spread, 0.25
-                )
-
-                combined_confidence = min(
-                    angle_confidence,
-                    combined_spread_confidence,
-                )
-
-            confidence = max(
-                spread_confidence,
-                combined_confidence,
-            )
-
+            confidence = _margin_confidence(fold_spread - spread, 0.25)
         else:
             return None, 0.0
 
@@ -327,6 +318,7 @@ class ShortcutFingerDetector:
 
         states: list[FingerState] = [thumb_state]
         confidence: list[float] = [thumb_confidence]
+        measures: list = [(thumb_angle, thumb_spread)]
 
         for name, (mcp, pip, tip) in _LONG_FINGERS.items():
             angle = _angle(
@@ -348,8 +340,15 @@ class ShortcutFingerDetector:
 
             states.append(state)
             confidence.append(score)
+            measures.append((angle, reach))
 
+        reasons = tuple(
+            "AMBIGUOUS" if state is None else ("EXTENDED" if state else "FOLDED")
+            for state in states
+        )
         return FingerObservation(
             tuple(states),  # type: ignore[arg-type]
             tuple(confidence),  # type: ignore[arg-type]
+            reasons,
+            tuple(measures),
         )
