@@ -63,18 +63,13 @@ FILTER_D_CUTOFF = 1.0
 SHORTCUT_MIN_HAND_SCORE = 0.60
 SHORTCUT_FAILURE_SHOWN_FOR = 4.0   # seconds the overlay keeps "SHORTCUT FAILED"
 
-# MediaPipe labels hands assuming a selfie-MIRRORED image ("If it is not the case,
-# please swap the handedness output in the application" - MediaPipe hands.md).
-# camera.py flips every frame (cv2.flip, capture thread), so the tracker already
-# receives a mirrored image and its labels are the physical hands: HandTracker
-# must be built with mirrored=True ("as-is"). Commit f110c0a changed this to
-# mirrored=False, which swaps the labels: the physical LEFT hand then drives the
-# mouse and the physical RIGHT hand drives the shortcuts. Default is therefore
-# "as-is". Check on the camera window: only your right hand shown must be
-# labelled "Right"; if not, run with --hand-labels swap. The value is
-# HandTracker(mirrored=...).
+# MediaPipe's handedness convention depends on whether the image is mirrored.
+# Although camera.py flips frames, the observed camera output on this machine
+# labels the physical hands in reverse. Default to `swap` so the physical RIGHT
+# hand drives the pointer and the physical LEFT hand drives shortcuts. Use
+# --hand-labels as-is to restore the unswapped MediaPipe convention if needed.
 HAND_LABEL_MODES = {"swap": False, "as-is": True}
-DEFAULT_HAND_LABELS = "as-is"
+DEFAULT_HAND_LABELS = "swap"
 
 
 def draw_text(frame, text, origin, scale, color):
@@ -194,6 +189,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
     shortcut_trace -- optional ShortcutTrace; one row per frame for the left hand.
     """
     frame_size = (0, 0)
+    shortcut_frame_size = (0, 0)
     fps = 0.0
     previous = clock()
     iterations = 0
@@ -206,6 +202,25 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
     watchdog_until = 0.0
     shortcut_note = None
     shortcut_note_until = 0.0
+    shortcut_recovery_required = False
+
+    def report_shortcut_failure(error, timestamp):
+        """Keep a left-hand failure from terminating the right-hand mouse loop."""
+        nonlocal shortcut_note, shortcut_note_until, shortcut_recovery_required
+        shortcut_note = f"SHORTCUT FAILED: {error}"[:70]
+        shortcut_note_until = timestamp + SHORTCUT_FAILURE_SHOWN_FOR
+        shortcut_recovery_required = True
+        try:
+            # A reset is essential after a detector/recognizer fault: the next
+            # action must be preceded by a fresh neutral pose.
+            shortcut_recognizer.reset()
+            shortcut_recovery_required = False
+        except Exception as reset_error:
+            shortcut_note = f"SHORTCUT FAILED: {error}; reset failed: {reset_error}"[:70]
+        try:
+            shortcut_recognizer.status = shortcut_note
+        except Exception:
+            pass
 
     while max_frames is None or iterations < max_frames:
         iterations += 1
@@ -232,7 +247,30 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             if status.tracking_lost:
                 recognizer.reset()
             if shortcut_recognizer is not None:
-                shortcut_recognizer.reset()
+                observe_foreground = getattr(
+                    shortcut_controller, "observe_foreground", None
+                )
+                if observe_foreground is not None:
+                    try:
+                        observe_foreground()
+                    except Exception as error:
+                        # MRU sampling must not block stuck-key release.
+                        report_shortcut_failure(error, now)
+                try:
+                    # Keyboard cleanup does not depend on a fresh camera frame.
+                    # Release a possibly-held modifier even while capture is
+                    # reconnecting, then disarm until a fresh neutral pose.
+                    if (shortcut_controller is not None
+                            and getattr(shortcut_controller, "release_pending", False)):
+                        if not shortcut_controller.release_all():
+                            raise OSError(
+                                "A previous keyboard key release is still pending; "
+                                "no new shortcut was sent"
+                            )
+                    shortcut_recognizer.reset()
+                    shortcut_recovery_required = False
+                except Exception as error:
+                    report_shortcut_failure(error, now)
             if trace is not None:
                 trace.record_no_frame(
                     now, status, diag, controller, proc_ms=(clock() - now) * 1000.0
@@ -243,11 +281,19 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             continue
 
         frame_h, frame_w = frame.shape[:2]
+        shortcut_skip_frame = False
         if (frame_w, frame_h) != frame_size:
             frame_size = (frame_w, frame_h)
             recognizer.set_frame_size(frame_w, frame_h)
-            if shortcut_recognizer is not None:
+        if shortcut_recognizer is not None and (frame_w, frame_h) != shortcut_frame_size:
+            try:
                 shortcut_recognizer.set_frame_size(frame_w, frame_h)
+                shortcut_frame_size = (frame_w, frame_h)
+            except Exception as error:
+                # Keep the old dimensions so this setup is retried on the
+                # next frame instead of silently leaving stale detector size.
+                report_shortcut_failure(error, now)
+                shortcut_skip_frame = True
 
         dt = max(now - previous, 1e-6)
         previous = now
@@ -271,22 +317,54 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         # disarms shortcuts until a fresh neutral pose is shown.
         if shortcut_recognizer is not None and shortcut_controller is not None:
             command = None
-            if left_hand is None or controller.paused:
-                shortcut_recognizer.reset()
-            else:
-                command = shortcut_recognizer.process(left_hand)
-                if command is not None:
-                    try:
+            observe_foreground = getattr(
+                shortcut_controller, "observe_foreground", None
+            )
+            if observe_foreground is not None:
+                try:
+                    # Keep the MRU list fresh, but never let a telemetry failure
+                    # block keyboard cleanup or terminate the mouse loop.
+                    observe_foreground()
+                except Exception as error:
+                    report_shortcut_failure(error, now)
+
+            try:
+                # A stuck-key release is safety cleanup, not gesture detection:
+                # retry it even if this frame's detector setup failed.
+                if getattr(shortcut_controller, "release_pending", False):
+                    if not shortcut_controller.release_all():
+                        raise OSError(
+                            "A previous keyboard key release is still pending; "
+                            "no new shortcut was sent"
+                        )
+                    shortcut_recognizer.reset()
+                elif shortcut_skip_frame:
+                    pass
+                elif shortcut_recovery_required:
+                    # Retry a failed reset, then wait for a fresh neutral
+                    # pose on a later frame before accepting commands.
+                    shortcut_recognizer.reset()
+                    shortcut_recovery_required = False
+                elif left_hand is None or controller.paused:
+                    shortcut_recognizer.reset()
+                else:
+                    command = shortcut_recognizer.process(left_hand)
+                    if command is not None:
                         shortcut_controller.execute(command)
-                    except Exception as error:   # the keyboard must never stop the mouse
-                        shortcut_note = f"SHORTCUT FAILED: {error}"[:70]
-                        shortcut_note_until = now + SHORTCUT_FAILURE_SHOWN_FOR
-                        shortcut_recognizer.status = shortcut_note
+            except Exception as error:
+                # Includes detector.observe/process, recognizer.reset,
+                # frame-size updates, and keyboard SendInput failures.
+                # None of these should terminate the right-hand pointer.
+                report_shortcut_failure(error, now)
+
             if shortcut_trace is not None:
-                shortcut_trace.record(
-                    now, hands, left_hand is not None and not controller.paused,
-                    controller.paused, shortcut_recognizer, command,
-                )
+                try:
+                    shortcut_trace.record(
+                        now, hands, left_hand is not None and not controller.paused,
+                        controller.paused, shortcut_recognizer, command,
+                    )
+                except Exception as error:
+                    report_shortcut_failure(error, now)
 
         fist = False
         stable = ""
@@ -370,7 +448,10 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
                 shortcut_recognizer.status if left_hand is not None and not controller.paused
                 else "NO LEFT HAND / PAUSED"
             )
-            if shortcut_note is not None and now < shortcut_note_until:
+            if (shortcut_controller is not None
+                    and getattr(shortcut_controller, "release_pending", False)):
+                left_status = "KEY RELEASE PENDING - RETRYING"
+            elif shortcut_note is not None and now < shortcut_note_until:
                 left_status = shortcut_note     # the next frame would overwrite it
             draw_text(frame, f"Left shortcut: {left_status}", (20, 230), 0.55, (255, 200, 0))
 
@@ -532,7 +613,7 @@ def main(argv=None) -> int:
             return 2
         print(f"Shortcut trace: writing every frame to {args.shortcut_trace}")
 
-    camera = tracker = controller = watchdog = None
+    camera = tracker = controller = watchdog = shortcut_controller = None
     exit_code = 0
 
     try:
@@ -589,6 +670,17 @@ def main(argv=None) -> int:
         # Always release the mouse button when the application closes.
         if controller is not None:
             controller.release_all()
+        # A partial keyboard SendInput batch can leave modifier keys down.
+        # Retry releases during shutdown too; never mask the original exit.
+        if shortcut_controller is not None:
+            try:
+                for _ in range(3):
+                    if shortcut_controller.release_all():
+                        break
+                if shortcut_controller.release_pending:
+                    print("Warning: keyboard key release is still pending at shutdown.")
+            except Exception as error:
+                print(f"Warning: could not confirm keyboard key release: {error}")
         if trace is not None:
             trace.close()
         if shortcut_trace is not None:

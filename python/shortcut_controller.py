@@ -91,6 +91,45 @@ class WindowsShortcutSender:
             ]
             user32.SendInput.restype = wintypes.UINT
         self._user32 = user32
+        # Keep keys whose key-up events Windows has not acknowledged. A
+        # partially inserted SendInput batch can otherwise leave a modifier
+        # logically held after the command has failed.
+        self._pending_keys = []
+
+    @property
+    def pending_keys(self):
+        """Virtual-key codes that still need a key-up event, in press order."""
+        return tuple(self._pending_keys)
+
+    def release_stuck(self) -> bool:
+        """Try to release every key still known to be down.
+
+        SendInput reports how many events it inserted. Since release events
+        are sent in reverse press order, a partial release removes the tail
+        of ``_pending_keys`` and preserves the remaining keys for the next
+        frame or shutdown attempt.
+        """
+        if not self._pending_keys:
+            return True
+
+        release_order = tuple(reversed(self._pending_keys))
+        events = self._events(release_order, key_up=True)
+        try:
+            inserted = int(
+                self._user32.SendInput(len(events), events, ctypes.sizeof(_INPUT))
+            )
+        except Exception:
+            return False
+
+        # SendInput is documented to return a count from zero through the
+        # requested event count. Treat an impossible value as unknown and
+        # retain every pending key rather than accidentally declaring the
+        # keyboard safe for another chord.
+        if inserted < 0 or inserted > len(release_order):
+            return False
+        if inserted:
+            del self._pending_keys[-inserted:]
+        return not self._pending_keys
 
     @staticmethod
     def _events(keys, key_up=False):
@@ -111,6 +150,15 @@ class WindowsShortcutSender:
         if len(set(chord)) != len(chord):
             raise ValueError("a shortcut chord cannot contain duplicate keys")
 
+        # Never start another chord while a previous modifier/key may still be
+        # down. Give the pending key-up events one chance to recover first.
+        if self._pending_keys and not self.release_stuck():
+            stuck = ", ".join(f"0x{key:02X}" for key in self._pending_keys)
+            raise OSError(
+                f"Previous shortcut key release is still pending ({stuck}); "
+                "no new shortcut was sent"
+            )
+
         press = self._events(chord, key_up=False)
         release = self._events(tuple(reversed(chord)), key_up=True)
         events = (_INPUT * (len(press) + len(release)))()
@@ -119,30 +167,101 @@ class WindowsShortcutSender:
         for offset, event in enumerate(release, start=len(press)):
             events[offset] = event
 
-        inserted = int(self._user32.SendInput(len(events), events, ctypes.sizeof(_INPUT)))
-        if inserted != len(events):
-            cleanup = self._events(tuple(reversed(chord)), key_up=True)
-            try:
-                released = int(self._user32.SendInput(len(cleanup), cleanup, ctypes.sizeof(_INPUT)))
-            except Exception:
-                released = -1
+        try:
+            inserted = int(
+                self._user32.SendInput(len(events), events, ctypes.sizeof(_INPUT))
+            )
+        except Exception as exc:
+            # The call failed before returning a count, so conservatively
+            # assume any key in the chord could have been pressed.
+            self._pending_keys = list(chord)
+            released = self.release_stuck()
             error = ctypes.get_last_error() if os.name == "nt" else 0
-            detail = ""
-            if released != len(cleanup):
-                detail = (
-                    f"; key release also failed ({released}/{len(cleanup)}): "
-                    "a modifier may remain down; tap Ctrl, Shift and Win"
-                )
-            raise OSError(error, f"Windows accepted {inserted}/{len(events)} keyboard events{detail}")
+            detail = "" if released else "; key release also failed: a modifier may remain down"
+            raise OSError(
+                error, f"SendInput failed while sending a keyboard chord{detail}"
+            ) from exc
+
+        if inserted == len(events):
+            return
+
+        if inserted < 0 or inserted > len(events):
+            # The API should never return an out-of-range count. Treat the
+            # state as unknown rather than risking a stuck modifier.
+            self._pending_keys = list(chord)
+        else:
+            pressed = min(inserted, len(chord))
+            released = max(0, inserted - len(chord))
+            self._pending_keys = list(chord[:pressed])
+            if released:
+                del self._pending_keys[-released:]
+
+        cleanup_ok = self.release_stuck()
+        error = ctypes.get_last_error() if os.name == "nt" else 0
+        detail = ""
+        if not cleanup_ok:
+            pending = ", ".join(f"0x{key:02X}" for key in self._pending_keys)
+            detail = (
+                f"; key release also failed: {pending} may remain down; "
+                "release will be retried before another shortcut"
+            )
+        raise OSError(
+            error, f"Windows accepted {inserted}/{len(events)} keyboard events{detail}"
+        )
 
 
 class ShortcutController:
     """Dispatch only the explicitly whitelisted shortcut command identifiers."""
 
-    def __init__(self, sender=None):
+    def __init__(self, sender=None, window_cycler=None):
         self._sender = sender
+        self._window_cycler = window_cycler
+        # Injected keyboard senders keep the old, host-independent behaviour
+        # unless a window cycler is explicitly injected by a test or caller.
+        self._window_cycler_disabled = sender is not None and window_cycler is None
+
+    def _get_window_cycler(self):
+        if self._window_cycler is None and not self._window_cycler_disabled:
+            if os.name != "nt":
+                return None
+            from window_cycler import WindowsWindowCycler
+            self._window_cycler = WindowsWindowCycler()
+        return self._window_cycler
+
+    def observe_foreground(self) -> None:
+        """Update the minimized-window cycle's MRU order from the active app."""
+        cycler = self._get_window_cycler()
+        if cycler is not None:
+            cycler.observe_foreground()
+
+    @property
+    def release_pending(self) -> bool:
+        return bool(getattr(self._sender, "pending_keys", ()))
+
+    def release_all(self) -> bool:
+        """Release any key left down by an incomplete SendInput batch."""
+        if self._sender is None:
+            return True
+        release = getattr(self._sender, "release_stuck", None)
+        return True if release is None else bool(release())
 
     def execute(self, command: str) -> None:
+        if command == "MINIMIZE_ACTIVE":
+            cycler = self._get_window_cycler()
+            if cycler is not None:
+                # Use SW_MINIMIZE, not Win+Down: Win+Down first restores a
+                # maximized window and requires a second gesture to minimize it.
+                cycler.minimize_foreground()
+                return
+
+        if command == "MAXIMIZE_ACTIVE":
+            cycler = self._get_window_cycler()
+            if cycler is not None:
+                # Do not fall back to Win+Up: with no minimized window that
+                # would act on an unrelated already-active application.
+                cycler.maximize_next_minimized()
+                return
+
         try:
             keys = SHORTCUT_KEYS[command]
         except (KeyError, TypeError) as exc:

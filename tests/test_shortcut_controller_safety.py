@@ -110,7 +110,7 @@ def test_partial_send_attempts_cleanup_and_reports_failed_key_release():
 
 
 def test_partial_send_with_successful_cleanup_does_not_claim_key_is_stuck():
-    fake = FakeUser32(results=(1, 2))
+    fake = FakeUser32(results=(1, 1))
     with pytest.raises(OSError) as error:
         WindowsShortcutSender(user32=fake).send(EXPECTED["FILE_EXPLORER"])
     assert "key release also failed" not in str(error.value)
@@ -121,3 +121,83 @@ def test_partial_send_with_successful_cleanup_does_not_claim_key_is_stuck():
 def test_input_structure_matches_native_windows_size():
     expected = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
     assert ctypes.sizeof(_INPUT) == expected
+
+
+def test_partial_sendinput_tracks_the_exact_key_that_still_needs_release():
+    fake = FakeUser32(results=(1, 0))
+    sender = WindowsShortcutSender(user32=fake)
+
+    with pytest.raises(OSError, match="key release also failed"):
+        sender.send(EXPECTED["FILE_EXPLORER"])
+
+    assert sender.pending_keys == (VK_LWIN,)
+    assert sender.release_stuck() is True
+    assert sender.pending_keys == ()
+    assert len(fake.calls) == 3
+    assert fake.calls[-1][2] == [(INPUT_KEYBOARD, VK_LWIN, KEYEVENTF_KEYUP)]
+
+
+def test_partial_keyup_batch_retains_only_keys_not_yet_released():
+    # Win, Shift, S are pressed and the first key-up (S) is accepted.
+    # The only remaining keys are Win and Shift.
+    fake = FakeUser32(results=(4, 1))
+    sender = WindowsShortcutSender(user32=fake)
+
+    with pytest.raises(OSError, match="key release also failed"):
+        sender.send(EXPECTED["SNIPPING_TOOL"])
+
+    assert sender.pending_keys == (VK_LWIN,)
+    assert fake.calls[1][2] == [(INPUT_KEYBOARD, VK_SHIFT, KEYEVENTF_KEYUP),
+                                (INPUT_KEYBOARD, VK_LWIN, KEYEVENTF_KEYUP)]
+
+
+def test_no_new_chord_is_sent_until_a_stuck_key_release_succeeds():
+    fake = FakeUser32(results=(1, 0, 0))
+    sender = WindowsShortcutSender(user32=fake)
+
+    with pytest.raises(OSError):
+        sender.send(EXPECTED["FILE_EXPLORER"])
+    assert sender.pending_keys == (VK_LWIN,)
+
+    with pytest.raises(OSError, match="no new shortcut was sent"):
+        sender.send(EXPECTED["TASK_VIEW"])
+    assert len(fake.calls) == 3             # only the retry release, no new chord
+    assert sender.pending_keys == (VK_LWIN,)
+
+    sender.send(EXPECTED["TASK_VIEW"])
+    assert sender.pending_keys == ()
+    assert len(fake.calls) == 5             # release retry, then new chord
+
+
+def test_controller_exposes_and_retries_a_pending_release():
+    fake = FakeUser32(results=(1, 0, 0, 1))
+    sender = WindowsShortcutSender(user32=fake)
+    controller = ShortcutController(sender=sender)
+
+    with pytest.raises(OSError):
+        controller.execute("FILE_EXPLORER")
+    assert controller.release_pending is True
+    assert controller.release_all() is False
+    assert controller.release_pending is True
+    assert controller.release_all() is True
+    assert controller.release_pending is False
+
+
+def test_controller_release_all_is_safe_for_a_simple_test_sender():
+    controller = ShortcutController(sender=RecordingSender())
+    assert controller.release_pending is False
+    assert controller.release_all() is True
+
+
+def test_impossible_release_count_keeps_the_key_pending_until_a_valid_retry():
+    fake = FakeUser32(results=(1, 2, 1))
+    sender = WindowsShortcutSender(user32=fake)
+
+    with pytest.raises(OSError, match="key release also failed"):
+        sender.send(EXPECTED["FILE_EXPLORER"])
+
+    # The first release batch contained one event, so a return value of two
+    # is invalid and must not clear the pending Win key.
+    assert sender.pending_keys == (VK_LWIN,)
+    assert sender.release_stuck() is True
+    assert sender.pending_keys == ()

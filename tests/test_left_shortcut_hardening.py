@@ -442,11 +442,11 @@ def test_pause_disarms_and_resume_needs_a_fresh_neutral(monkeypatch):
 
 # ------------------------------------------------------------- hand labels
 
-def test_the_default_hand_label_convention_matches_the_mirrored_camera():
+def test_the_default_hand_label_mode_matches_the_observed_physical_mapping():
     import importlib
     real_main = importlib.import_module("main")
     parser = real_main.build_parser()
-    assert parser.parse_args([]).hand_labels == "as-is"
+    assert parser.parse_args([]).hand_labels == "swap"
     assert parser.parse_args(["--hand-labels", "swap"]).hand_labels == "swap"
     with pytest.raises(SystemExit):
         parser.parse_args(["--hand-labels", "mirror"])
@@ -526,13 +526,13 @@ def test_the_shortcut_trace_option_is_parsed():
     assert parser.parse_args(["--shortcut-trace", "x.csv"]).shortcut_trace == "x.csv"
 
 
-def test_the_camera_mirrors_frames_so_the_tracker_must_not_swap_labels():
-    """camera.py flips every frame; MediaPipe labels assume a mirrored image."""
+def test_camera_specific_hand_label_default_applies_the_observed_swap():
+    """The actual camera reports physical hands opposite to the app roles."""
     import importlib
     camera_source = (Path(__file__).resolve().parents[1] / "python" / "camera.py").read_text(encoding="utf-8")
     assert "cv2.flip(frame, 1)" in camera_source
     real_main = importlib.import_module("main")
-    assert real_main.HAND_LABEL_MODES[real_main.DEFAULT_HAND_LABELS] is True      # mirrored=True: no swap
+    assert real_main.HAND_LABEL_MODES[real_main.DEFAULT_HAND_LABELS] is False     # mirrored=False: swap labels
 
 
 # ----------------------------------------- thumb thresholds from real frames
@@ -596,3 +596,304 @@ def test_open_palm_needs_a_clearly_open_thumb():
     points[4] = [points[5][0] - 0.80 * palm_width, points[5][1], 0.0]
     observation = detector.observe(SimpleNamespace(landmarks=tuple(tuple(p) for p in points)))
     assert observation.pose is None and "thumb" in observation.uncertain_fingers
+
+
+def test_a_recognizer_process_failure_isolated_from_the_pointer_loop(monkeypatch):
+    class FailsOnce:
+        def __init__(self, inner):
+            self.inner = inner
+            self.failed = False
+            self.status = "READY"
+
+        def set_frame_size(self, width, height):
+            self.inner.set_frame_size(width, height)
+
+        def reset(self):
+            self.inner.reset()
+
+        def process(self, hand):
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("synthetic finger detector failure")
+            result = self.inner.process(hand)
+            self.status = self.inner.status
+            return result
+
+    frames = (
+        [both(NEUTRAL_POSE)]
+        + [both((False, True, False, False, False))] * 7
+        + [both(NEUTRAL_POSE)] * 4
+    )
+    h = Harness(frames)
+    h.left_rec = FailsOnce(h.left_rec)
+    h.run(monkeypatch)
+
+    assert len(h.right_ctl.updated) == len(frames)
+    assert h.sender.calls == []                  # no command without re-arming neutral
+    assert any("SHORTCUT FAILED" in status for status in h.statuses)
+
+
+def test_a_shortcut_reset_failure_does_not_stop_pointer_processing(monkeypatch):
+    class ResetFailsOnce:
+        def __init__(self, inner):
+            self.inner = inner
+            self.failed = False
+            self.status = "READY"
+
+        def set_frame_size(self, width, height):
+            self.inner.set_frame_size(width, height)
+
+        def process(self, hand):
+            return self.inner.process(hand)
+
+        def reset(self):
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("synthetic reset failure")
+            self.inner.reset()
+            self.status = self.inner.status
+
+    # A missing left hand invokes reset immediately. The first reset fails;
+    # the loop retries it and the right-hand path must keep receiving frames.
+    frames = [[_Hand("Right")]] * 2 + [both(NEUTRAL_POSE)] * 4
+    h = Harness(frames)
+    h.left_rec = ResetFailsOnce(h.left_rec)
+    h.run(monkeypatch)
+
+    assert len(h.right_ctl.updated) == len(frames)
+    assert any("SHORTCUT FAILED" in status for status in h.statuses)
+
+
+def test_pending_keyboard_release_blocks_commands_until_it_is_confirmed(monkeypatch):
+    class RetryingSender:
+        def __init__(self):
+            self.pending_keys = (0x5B,)
+            self.release_attempts = 0
+            self.calls = []
+
+        def release_stuck(self):
+            self.release_attempts += 1
+            if self.release_attempts >= 2:
+                self.pending_keys = ()
+            return not self.pending_keys
+
+        def send(self, keys):
+            self.calls.append(tuple(keys))
+
+    sender = RetryingSender()
+    frames = [both(NEUTRAL_POSE)] * 4 + [both(MINIMIZE)] * 7
+    h = Harness(frames)
+    h.left_ctl = ShortcutController(sender=sender)
+    h.run(monkeypatch)
+
+    assert sender.release_attempts == 2
+    assert sender.calls == [SHORTCUT_KEYS["MINIMIZE_ACTIVE"]]
+    assert len(h.right_ctl.updated) == len(frames)
+
+
+def test_shortcut_frame_size_setup_is_retried_after_a_failure(monkeypatch):
+    class FrameSizeFailsOnce:
+        def __init__(self, inner):
+            self.inner = inner
+            self.calls = 0
+            self.status = "READY"
+
+        def set_frame_size(self, width, height):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("synthetic frame-size setup failure")
+            self.inner.set_frame_size(width, height)
+
+        def reset(self):
+            self.inner.reset()
+            self.status = self.inner.status
+
+        def process(self, hand):
+            result = self.inner.process(hand)
+            self.status = self.inner.status
+            return result
+
+    h = Harness([both(NEUTRAL_POSE)] * 5)
+    wrapper = FrameSizeFailsOnce(h.left_rec)
+    h.left_rec = wrapper
+    h.run(monkeypatch)
+
+    assert wrapper.calls == 2
+    assert len(h.right_ctl.updated) == 5
+    assert any("SHORTCUT FAILED" in status for status in h.statuses)
+
+
+def test_pending_key_release_is_retried_even_when_the_left_hand_is_missing(monkeypatch):
+    class RetryingSender:
+        def __init__(self):
+            self.pending_keys = (0x5B,)
+            self.release_attempts = 0
+
+        def release_stuck(self):
+            self.release_attempts += 1
+            if self.release_attempts >= 2:
+                self.pending_keys = ()
+            return not self.pending_keys
+
+        def send(self, keys):
+            raise AssertionError("no shortcut should run without a left hand")
+
+    sender = RetryingSender()
+    h = Harness([[_Hand("Right")]] * 2)
+    h.left_ctl = ShortcutController(sender=sender)
+    h.run(monkeypatch)
+
+    assert sender.release_attempts == 2
+    assert sender.pending_keys == ()
+    assert len(h.right_ctl.updated) == 2
+
+
+def test_pending_keyboard_release_is_retried_while_camera_has_no_frames(monkeypatch):
+    class RetryingSender:
+        def __init__(self):
+            self.pending_keys = (0x5B,)
+            self.release_attempts = 0
+
+        def release_stuck(self):
+            self.release_attempts += 1
+            if self.release_attempts >= 2:
+                self.pending_keys = ()
+            return not self.pending_keys
+
+        def send(self, keys):
+            raise AssertionError("no shortcut should run without a camera frame")
+
+    sender = RetryingSender()
+    h = Harness([both(NEUTRAL_POSE)] * 3, camera_flags=[False] * 3)
+    h.left_ctl = ShortcutController(sender=sender)
+    h.run(monkeypatch)
+
+    assert sender.release_attempts == 2
+    assert sender.pending_keys == ()
+    assert len(h.right_ctl.updated) == 0  # no valid frames reached pointer tracking
+
+
+def test_pending_key_release_status_remains_visible_while_release_is_rejected(monkeypatch):
+    class StuckSender:
+        def __init__(self):
+            self.pending_keys = (0x5B,)
+            self.calls = 0
+
+        def release_stuck(self):
+            self.calls += 1
+            return False
+
+        def send(self, keys):
+            raise AssertionError("a new chord must be blocked")
+
+    sender = StuckSender()
+    h = Harness([both(NEUTRAL_POSE)] * 7, step=1.0)
+    h.left_ctl = ShortcutController(sender=sender)
+    h.run(monkeypatch)
+
+    assert sender.calls >= 7
+    assert len(h.right_ctl.updated) == 7
+    assert all("KEY RELEASE PENDING - RETRYING" in status for status in h.statuses)
+
+
+def test_pending_key_release_is_retried_even_when_shortcut_frame_setup_fails(monkeypatch):
+    class FrameSizeFailsOnce:
+        def __init__(self, inner):
+            self.inner = inner
+            self.calls = 0
+            self.status = "READY"
+
+        def set_frame_size(self, width, height):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("synthetic frame-size setup failure")
+            self.inner.set_frame_size(width, height)
+
+        def reset(self):
+            self.inner.reset()
+            self.status = self.inner.status
+
+        def process(self, hand):
+            result = self.inner.process(hand)
+            self.status = self.inner.status
+            return result
+
+    class RetryingSender:
+        def __init__(self):
+            self.pending_keys = (0x5B,)
+            self.release_attempts = 0
+
+        def release_stuck(self):
+            self.release_attempts += 1
+            if self.release_attempts >= 2:
+                self.pending_keys = ()
+            return not self.pending_keys
+
+        def send(self, keys):
+            raise AssertionError("no command should fire during recovery")
+
+    sender = RetryingSender()
+    h = Harness([both(NEUTRAL_POSE)] * 4)
+    h.left_rec = FrameSizeFailsOnce(h.left_rec)
+    h.left_ctl = ShortcutController(sender=sender)
+    h.run(monkeypatch)
+
+    assert h.left_rec.calls == 2
+    assert sender.release_attempts == 2
+    assert sender.pending_keys == ()
+    assert len(h.right_ctl.updated) == 4
+
+
+
+def test_main_loop_samples_foreground_history_on_frames_and_camera_gaps(monkeypatch):
+    class ForegroundHistory:
+        def __init__(self):
+            self.observations = 0
+
+        def observe_foreground(self):
+            self.observations += 1
+
+        def maximize_next_minimized(self):
+            return None
+
+    frames = [both(NEUTRAL_POSE)] * 3
+    h = Harness(frames, camera_flags=[True, False, True])
+    history = ForegroundHistory()
+    h.left_ctl = ShortcutController(sender=h.sender, window_cycler=history)
+    h.run(monkeypatch)
+
+    assert history.observations == 3
+    assert len(h.right_ctl.updated) == 2
+
+
+
+def test_foreground_history_failure_does_not_block_pending_keyboard_cleanup(monkeypatch):
+    class RetryingSender:
+        def __init__(self):
+            self.pending_keys = (0x5B,)
+            self.release_attempts = 0
+            self.calls = []
+
+        def release_stuck(self):
+            self.release_attempts += 1
+            self.pending_keys = ()
+            return True
+
+        def send(self, keys):
+            self.calls.append(tuple(keys))
+
+    class FailingForegroundHistory:
+        def observe_foreground(self):
+            raise OSError("foreground window query failed")
+
+        def maximize_next_minimized(self):
+            return None
+
+    sender = RetryingSender()
+    h = Harness([both(NEUTRAL_POSE)] * 3)
+    h.left_ctl = ShortcutController(sender=sender, window_cycler=FailingForegroundHistory())
+    h.run(monkeypatch)
+
+    assert sender.release_attempts == 1
+    assert sender.pending_keys == ()
+    assert len(h.right_ctl.updated) == 3

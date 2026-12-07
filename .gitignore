@@ -9,3 +9,4 @@ venv/
 # Diagnostic traces (python python/main.py --trace ...): personal, large, regenerated
 trace*.csv
 *.csv.meta.json
+*.zip
