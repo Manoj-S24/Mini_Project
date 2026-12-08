@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from dataclasses import dataclass
 from ctypes import wintypes
 
 # Windows virtual-key codes.
@@ -210,6 +211,21 @@ class WindowsShortcutSender:
         )
 
 
+@dataclass(frozen=True)
+class ShortcutExecutionResult:
+    """What the controller can verify about one shortcut request.
+
+    SENT means the keyboard sender accepted the chord; it does not prove that
+    the foreground application processed it. APPLIED is reserved for window
+    operations whose resulting state was checked by the window cycler.
+    NO_TARGET means a window action had no eligible target.
+    """
+
+    outcome: str
+    message: str
+    target: int | None = None
+
+
 class ShortcutController:
     """Dispatch only the explicitly whitelisted shortcut command identifiers."""
 
@@ -245,22 +261,34 @@ class ShortcutController:
         release = getattr(self._sender, "release_stuck", None)
         return True if release is None else bool(release())
 
-    def execute(self, command: str) -> None:
+    def execute(self, command: str) -> ShortcutExecutionResult:
         if command == "MINIMIZE_ACTIVE":
             cycler = self._get_window_cycler()
             if cycler is not None:
                 # Use SW_MINIMIZE, not Win+Down: Win+Down first restores a
                 # maximized window and requires a second gesture to minimize it.
-                cycler.minimize_foreground()
-                return
+                if not cycler.minimize_foreground():
+                    return ShortcutExecutionResult(
+                        "NO_TARGET", "No eligible foreground window to minimize"
+                    )
+                return ShortcutExecutionResult(
+                    "APPLIED", "Active window minimized"
+                )
 
         if command == "MAXIMIZE_ACTIVE":
             cycler = self._get_window_cycler()
             if cycler is not None:
                 # Do not fall back to Win+Up: with no minimized window that
                 # would act on an unrelated already-active application.
-                cycler.maximize_next_minimized()
-                return
+                target = cycler.maximize_next_minimized()
+                if target is None:
+                    return ShortcutExecutionResult(
+                        "NO_TARGET", "No minimized application window available"
+                    )
+                return ShortcutExecutionResult(
+                    "APPLIED", "Minimized application window restored and maximized",
+                    int(target),
+                )
 
         try:
             keys = SHORTCUT_KEYS[command]
@@ -270,3 +298,7 @@ class ShortcutController:
         if self._sender is None:
             self._sender = WindowsShortcutSender()
         self._sender.send(keys)
+        return ShortcutExecutionResult(
+            "SENT", "Keyboard shortcut input was accepted by the sender; "
+            "target application handling is not verified",
+        )

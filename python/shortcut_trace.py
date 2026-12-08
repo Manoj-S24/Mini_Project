@@ -18,6 +18,8 @@ COLUMNS = (
      "pattern", "uncertain"]
     + [f"{name}_{field}" for name in FINGER_NAMES
        for field in ("state", "conf", "reason", "angle", "ratio")]
+    + ["execution_outcome", "execution_message", "execution_target",
+       "execution_error", "execution_duration_ms", "frame_kind", "recognizer_step"]
 )
 
 
@@ -34,7 +36,11 @@ class ShortcutTrace:
         self._rows = 0
         self.failed = False
 
-    def record(self, t, hands, left_routed, paused, recognizer, command=None) -> None:
+    def record(
+        self, t, hands, left_routed, paused, recognizer, command=None,
+        execution_result=None, execution_error="", execution_duration_ms=None,
+        frame_kind="frame", recognizer_step="process",
+    ) -> None:
         if self.failed:
             return
         try:
@@ -61,12 +67,35 @@ class ShortcutTrace:
                     "" if measured is None else f"{measured[0]:.1f}",
                     "" if measured is None else f"{measured[1]:.3f}",
                 ]
+            row.extend([
+                getattr(execution_result, "outcome", "") or "",
+                getattr(execution_result, "message", "") or "",
+                (
+                    f"0x{int(execution_result.target):X}"
+                    if getattr(execution_result, "target", None) is not None else ""
+                ),
+                str(execution_error or ""),
+                (
+                    f"{float(execution_duration_ms):.3f}"
+                    if execution_duration_ms is not None else ""
+                ),
+                str(frame_kind), str(recognizer_step),
+            ])
             self._writer.writerow(row)
             self._rows += 1
             if self._rows % self._flush_every == 0:
                 self._file.flush()
         except Exception:
             self.failed = True
+
+    def record_no_frame(
+        self, t, paused, recognizer, reset_succeeded: bool = True,
+    ) -> None:
+        """Record a camera gap and whether its recognizer reset succeeded."""
+        self.record(
+            t, (), False, paused, recognizer, frame_kind="no_frame",
+            recognizer_step="reset" if reset_succeeded else "skip",
+        )
 
     def close(self) -> None:
         try:

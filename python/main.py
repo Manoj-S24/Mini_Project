@@ -61,7 +61,8 @@ FILTER_D_CUTOFF = 1.0
 # Separate confidence gate for shortcut execution only. The existing right-
 # hand pointer continues to use PointerConfig.min_hand_score unchanged.
 SHORTCUT_MIN_HAND_SCORE = 0.60
-SHORTCUT_FAILURE_SHOWN_FOR = 4.0   # seconds the overlay keeps "SHORTCUT FAILED"
+SHORTCUT_NOTE_SHOWN_FOR = 4.0     # seconds an execution result or failure stays visible
+SHORTCUT_FAILURE_SHOWN_FOR = SHORTCUT_NOTE_SHOWN_FOR  # compatibility alias
 
 # MediaPipe's handedness convention depends on whether the image is mirrored.
 # Although camera.py flips frames, the observed camera output on this machine
@@ -124,6 +125,24 @@ def backend_notice(mouse):
             "Use --backend sendinput for acknowledged input."
         )
     return None
+
+
+def shortcut_result_text(command, result) -> str:
+    """Describe only what the shortcut controller can actually verify."""
+    outcome = getattr(result, "outcome", "UNCONFIRMED")
+    message = str(getattr(result, "message", "") or "")
+    if outcome == "NO_TARGET":
+        label, detail = "NO TARGET", message or command.replace("_", " ")
+    elif outcome == "APPLIED":
+        label, detail = "APPLIED", message or command.replace("_", " ")
+    elif outcome == "SENT":
+        label = "SENT"
+        detail = f"{command.replace('_', ' ')} (target handling not verified)"
+    elif outcome == "UNCONFIRMED":
+        label, detail = "UNCONFIRMED", message or "Controller returned no verifiable result"
+    else:
+        label, detail = f"RESULT {outcome}", message or command.replace("_", " ")
+    return f"{label}: {detail}"[:70]
 
 
 def rebase_scroll(recognizer) -> None:
@@ -203,24 +222,30 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
     shortcut_note = None
     shortcut_note_until = 0.0
     shortcut_recovery_required = False
+    shortcut_reset_before_process = False
 
     def report_shortcut_failure(error, timestamp):
         """Keep a left-hand failure from terminating the right-hand mouse loop."""
         nonlocal shortcut_note, shortcut_note_until, shortcut_recovery_required
+        nonlocal shortcut_reset_before_process
         shortcut_note = f"SHORTCUT FAILED: {error}"[:70]
-        shortcut_note_until = timestamp + SHORTCUT_FAILURE_SHOWN_FOR
+        shortcut_note_until = timestamp + SHORTCUT_NOTE_SHOWN_FOR
         shortcut_recovery_required = True
+        reset_succeeded = False
         try:
             # A reset is essential after a detector/recognizer fault: the next
             # action must be preceded by a fresh neutral pose.
             shortcut_recognizer.reset()
             shortcut_recovery_required = False
+            shortcut_reset_before_process = True
+            reset_succeeded = True
         except Exception as reset_error:
             shortcut_note = f"SHORTCUT FAILED: {error}; reset failed: {reset_error}"[:70]
         try:
             shortcut_recognizer.status = shortcut_note
         except Exception:
             pass
+        return reset_succeeded
 
     while max_frames is None or iterations < max_frames:
         iterations += 1
@@ -247,6 +272,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
             if status.tracking_lost:
                 recognizer.reset()
             if shortcut_recognizer is not None:
+                no_frame_reset_succeeded = False
                 observe_foreground = getattr(
                     shortcut_controller, "observe_foreground", None
                 )
@@ -269,8 +295,20 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
                             )
                     shortcut_recognizer.reset()
                     shortcut_recovery_required = False
+                    no_frame_reset_succeeded = True
                 except Exception as error:
-                    report_shortcut_failure(error, now)
+                    no_frame_reset_succeeded = report_shortcut_failure(error, now)
+                record_shortcut_gap = getattr(shortcut_trace, "record_no_frame", None)
+                if callable(record_shortcut_gap):
+                    try:
+                        # Keep camera gaps explicit: replay must disarm here even
+                        # when the dropout is shorter than the recognizer's gap limit.
+                        record_shortcut_gap(
+                            now, controller.paused, shortcut_recognizer,
+                            reset_succeeded=no_frame_reset_succeeded,
+                        )
+                    except Exception as error:
+                        report_shortcut_failure(error, now)
             if trace is not None:
                 trace.record_no_frame(
                     now, status, diag, controller, proc_ms=(clock() - now) * 1000.0
@@ -282,6 +320,7 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
 
         frame_h, frame_w = frame.shape[:2]
         shortcut_skip_frame = False
+        shortcut_reset_before_process = False
         if (frame_w, frame_h) != frame_size:
             frame_size = (frame_w, frame_h)
             recognizer.set_frame_size(frame_w, frame_h)
@@ -317,6 +356,11 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
         # disarms shortcuts until a fresh neutral pose is shown.
         if shortcut_recognizer is not None and shortcut_controller is not None:
             command = None
+            shortcut_execution_result = None
+            shortcut_execution_error = ""
+            shortcut_execution_duration_ms = None
+            shortcut_execution_finished_at = None
+            shortcut_step = "skip"
             observe_foreground = getattr(
                 shortcut_controller, "observe_foreground", None
             )
@@ -338,30 +382,75 @@ def run_loop(camera, tracker, recognizer, controller, hotkeys, show,
                             "no new shortcut was sent"
                         )
                     shortcut_recognizer.reset()
+                    shortcut_step = "reset"
                 elif shortcut_skip_frame:
-                    pass
+                    # The failing frame-size update normally reset the
+                    # recognizer; otherwise leave it untouched and retry the
+                    # recovery on the next frame.
+                    shortcut_step = "reset" if shortcut_reset_before_process else "skip"
                 elif shortcut_recovery_required:
                     # Retry a failed reset, then wait for a fresh neutral
                     # pose on a later frame before accepting commands.
                     shortcut_recognizer.reset()
                     shortcut_recovery_required = False
+                    shortcut_step = "reset"
                 elif left_hand is None or controller.paused:
                     shortcut_recognizer.reset()
+                    shortcut_step = "reset"
                 else:
+                    shortcut_step = (
+                        "reset_then_process" if shortcut_reset_before_process else "process"
+                    )
                     command = shortcut_recognizer.process(left_hand)
                     if command is not None:
-                        shortcut_controller.execute(command)
+                        execution_started = clock()
+                        try:
+                            shortcut_execution_result = shortcut_controller.execute(command)
+                        except Exception as execution_error:
+                            shortcut_execution_error = (
+                                f"{type(execution_error).__name__}: {execution_error}"
+                            )
+                            raise
+                        finally:
+                            shortcut_execution_finished_at = clock()
+                            shortcut_execution_duration_ms = max(
+                                0.0,
+                                (shortcut_execution_finished_at - execution_started) * 1000.0,
+                            )
+                        shortcut_note = shortcut_result_text(
+                            command, shortcut_execution_result
+                        )
+                        shortcut_note_until = (
+                            shortcut_execution_finished_at + SHORTCUT_NOTE_SHOWN_FOR
+                        )
             except Exception as error:
                 # Includes detector.observe/process, recognizer.reset,
                 # frame-size updates, and keyboard SendInput failures.
                 # None of these should terminate the right-hand pointer.
-                report_shortcut_failure(error, now)
+                failure_time = (
+                    shortcut_execution_finished_at
+                    if shortcut_execution_finished_at is not None else now
+                )
+                reset_succeeded = report_shortcut_failure(error, failure_time)
+                if reset_succeeded:
+                    if command is not None and shortcut_step == "process":
+                        # The gesture fired before its OS action failed. Replay
+                        # that recognition, then reproduce the recovery reset.
+                        shortcut_step = "process_then_reset"
+                    elif command is not None and shortcut_step == "reset_then_process":
+                        shortcut_step = "reset_then_process_then_reset"
+                    elif shortcut_step not in (
+                        "process_then_reset", "reset_then_process_then_reset"
+                    ):
+                        shortcut_step = "reset"
 
             if shortcut_trace is not None:
                 try:
                     shortcut_trace.record(
                         now, hands, left_hand is not None and not controller.paused,
                         controller.paused, shortcut_recognizer, command,
+                        shortcut_execution_result, shortcut_execution_error,
+                        shortcut_execution_duration_ms, "frame", shortcut_step,
                     )
                 except Exception as error:
                     report_shortcut_failure(error, now)
