@@ -10,3 +10,4 @@ venv/
 trace*.csv
 *.csv.meta.json
 *.zip
+.serena/

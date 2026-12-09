@@ -1,218 +1,277 @@
-# Camera-Based Universal Gesture Pointing System (Windows)
+# Universal Gesture Pointer
 
-Control the Windows mouse with your hand through a normal webcam.
-MediaPipe finds the hand, a C engine smooths the cursor, pyautogui or
-SendInput sends the input.
+A Windows desktop application that uses a webcam to control the mouse pointer and trigger selected Windows shortcuts with hand gestures. Hand tracking is provided by MediaPipe Tasks; cursor movement is smoothed by a native C engine when available, with a Python fallback.
 
-## Setup (Windows 10/11, 64-bit)
+## Features
 
-1. Install 64-bit Python 3.10 or newer. Current MediaPipe 1.x publishes one
-   universal Windows wheel (`py3-none-win_amd64`), so 3.13 works. Older 0.10.x
-   wheels are tied to specific Python versions; if pip cannot find one, upgrade
-   MediaPipe or use Python 3.12.
-2. `pip install -r requirements.txt`
-3. Download the model: `curl -L -o models/hand_landmarker.task <hand_landmarker URL from the MediaPipe docs>`
+- Move the pointer with the index finger.
+- Left-click, double-click, right-click, drag and drop, and vertical or horizontal scrolling.
+- Use the other hand to trigger a small, predefined set of Windows shortcuts.
+- Select either the PyAutoGUI or native `SendInput` mouse backend.
+- Run with the C cursor engine or the built-in Python implementation.
+- View live diagnostics and record CSV traces when investigating input or gesture issues.
+- Release held mouse buttons when tracking is lost, the application is paused, or the frame loop stalls.
 
-## Build the C cursor engine (optional, recommended)
+## Requirements
 
-Build 64-bit to match Python:
+- Windows 10 or Windows 11, 64-bit.
+- 64-bit Python 3.10–3.14.
+- A webcam.
+- A working display session; this application sends input to the active Windows desktop.
+- A C compiler is optional and is only needed to build the native cursor engine.
 
-- MinGW-w64: `gcc -O2 -shared -o python/cursor_engine.dll python/cursor_engine.c`
-- MSVC (x64 Native Tools): `cl /LD /O2 python/cursor_engine.c /Fe:python/cursor_engine.dll`
+The project uses the MediaPipe Tasks API. Refer to the [MediaPipe Python setup guide](https://developers.google.com/edge/mediapipe/solutions/setup_python) for current platform and Python compatibility information.
 
-`cursor_filter.load_engine()` loads the DLL only if it exports the current
-interface (`set_smoothing_params`, i.e. the One Euro build). A missing, broken
-or stale DLL is rejected with a rebuild hint and the identical Python filter
-takes over, so smoothing settings always take effect. Binaries are gitignored;
-rebuild after changing `cursor_engine.c`.
+## Installation
+
+Clone the repository and open the project directory:
+
+```powershell
+git clone https://github.com/Manoj-S24/Mini_Project.git
+cd Mini_Project
+```
+
+Create and activate a virtual environment:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+```
+
+Install the application dependencies:
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+The MediaPipe model is included in the repository at `models/hand_landmarker.task`. No separate model download is required for a normal clone. If that file is missing from your copy, download the official Hand Landmarker model:
+
+```powershell
+curl.exe -L "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" -o models\hand_landmarker.task
+```
+
+See the [MediaPipe Hand Landmarker documentation](https://developers.google.com/edge/mediapipe/solutions/vision/hand_landmarker) for details about the model and landmark output.
+
+## Build the native cursor engine (optional)
+
+The application can run without compiling the C engine. When `python/cursor_engine.dll` is unavailable or incompatible, the program uses the Python implementation automatically.
+
+To build the DLL with MinGW-w64 GCC from the repository root:
+
+```powershell
+gcc -O2 -shared -o python\cursor_engine.dll python\cursor_engine.c
+```
+
+Or, from an x64 Native Tools Command Prompt for Visual Studio:
+
+```bat
+cl /LD /O2 python\cursor_engine.c /Fe:python\cursor_engine.dll
+```
+
+Use a 64-bit compiler to match the 64-bit Python installation. Rebuild the DLL after modifying `python/cursor_engine.c`. The DLL is a build output and is not stored in the repository.
+
+At startup, the application reports whether it loaded the C library or selected the Python fallback.
 
 ## Run
 
-`python python/main.py` (`--camera N` to pick another camera)
+Start the application using the default camera and mouse backend:
 
-`--backend pyautogui` (default) or `--backend sendinput`. SendInput maps 0..65535
-across the whole virtual desktop, so one gesture reaches monitors left of or
-above the primary; use it on multi-monitor setups.
-
-The default pyautogui backend is **best-effort**: it cannot report a click or
-button release that Windows refused, so the program cannot tell and the trace
-marks its results `unknown`. `--backend sendinput` acknowledges every event
-(and the program says so at start-up when it is not in use). Neither was run on
-real Windows hardware while this was written; see the smoke test below.
-
-## Gestures
-
-| Gesture                                      | Action                                                         |
-| -------------------------------------------- | -------------------------------------------------------------- |
-| Index finger up                              | Move cursor                                                    |
-| Quick thumb-index pinch                      | Left click                                                     |
-| Two quick thumb-index pinches (within 0.4 s) | Double click, both clicks at the first click's locked position |
-| Pinch and hold (0.25 s)                      | Drag; release to drop                                          |
-| Thumb-middle pinch                           | Right click, one click when the pinch opens                    |
-| Index + middle up (scroll pose)              | Scroll up / down / left / right (joystick style)               |
-
-Right click uses its own 0.28 start / 0.40 release ratio and is ignored while a
-left click, drag, scroll mode or fist is active. A short pinch is one left
-click; two short pinches inside `PointerConfig.double_click_window` become one
-double click (set it to 0 to disable pairing).
-
-Like a mouse, the cursor does not move while the right click is pressed. When
-the thumb-middle pinch starts, the cursor parks at where you were aiming about
-200 ms earlier (the same lookback as the left click), the click is sent there
-when the pinch opens, and the cursor then stays put for
-`PointerConfig.right_click_settle` (0.20 s; 0 turns it off) so the opening
-fingers cannot drag it away as the menu appears. Fingers resting together for
-longer than `PointerConfig.right_pinch_timeout` (1.0 s) are treated as "not a
-click": the cursor is released and nothing fires when they open.
-
-One gesture owns the hand at a time: while a thumb-middle pinch is held, a
-thumb-index pinch cannot start (and the other way round); if both close in the
-same frame the left pinch wins. The pinch that owned the hand when a frame
-began keeps it for that whole frame: the other pinch cannot start on the very
-frame the owner releases, it has to open once and close again. A second quick pinch is snapped onto the first
-click only when it lands within `PointerConfig.double_click_snap_px` (30 px) of
-it; aimed at another spot it clicks there. `pinch_confirm_frames` (default 1)
-can require several consecutive frames before a pinch counts. Scrolling uses
-`scroll_speed` (vertical, 200) and `hscroll_speed` (horizontal, 240) wheel units
-per tick, and one delayed frame can add at most `scroll_max_dt` (0.10 s) of
-scrolling. The hand is rejected only when its landmarks are unusable; MediaPipe's
-left/right confidence is ignored unless you pass `--min-hand-score 0.6`.
-
-The cursor never jumps when it starts following the finger again after a click,
-a drop, the right-click hold, scrolling or a tracking loss: the gap is faded out
-over `PointerConfig.release_glide_seconds` (0.20 s; 0 = jump at once). A pinch
-that lost to the other pinch must open before it can start, and a right click
-between two left clicks ends the pending double-click pair. The double-click
-pairing is the app's own approximation (0.40 s, 30 px), not Windows' configured
-double-click time and rectangle. `--pinch-confirm-frames N` (default 1) rejects
-one-frame glitches at the cost of about one frame of delay per extra frame.
-
-A pinch that is still closed when you leave scroll mode must be opened once
-before it can click, so leaving the scroll pose never fires a click. A hand that
-drops out for a moment (up to `lost_grace`, 0.20 s) and comes back elsewhere is
-glided to, not jumped to; a drag in progress survives such a gap.
-
-If Windows refuses to release a mouse button, the app does not forget it: the
-release is retried every frame, no new press starts until it is accepted, and
-the overlay shows "Mouse button release was rejected: retrying". The SendInput
-backend also remembers a refused release (`buttons_held()`) and retries it on
-its next move. Vertical scroll units are raw Windows wheel units in both
-backends (pyautogui's Windows `_scroll` passes them to `mouse_event` unscaled).
-Hands whose landmarks are malformed are dropped before anything draws them.
-
-With `--backend sendinput`, input that Windows refuses (elevated window, locked
-desktop) is counted and the overlay shows a warning.
-
-## Finding out why a click failed
-
-`python python/main.py --trace trace.csv` writes one row per loop pass and a
-`trace.csv.meta.json` naming the backend and every setting. Columns:
-`kind` (`frame`, or `no_frame` for a pass without a camera frame), `hand`,
-`handedness_score` (MediaPipe's left/right confidence, not landmark quality),
-`raw` and `stable` gesture (stable is what the controller acts on), `label`,
-`fist`, both pinch ratios, pinch/drag state, the two wait-for-open flags,
-`release_pending`, `held` (buttons the adapter could not release), cursor
-position, `events` (button calls with position), `results` (what the backend
-answered: `ok`, `REFUSED`, `unknown`, `ERR:...`) and `proc_ms`.
-Do about ten failing right clicks and read the rows around them. Do not commit
-trace files (they are in `.gitignore`).
-
-## Right click: the gates a real trace showed
-
-In one 50-attempt session, 36 right pinches clicked. Of the 14 that did not:
-7 were held longer than `right_pinch_timeout` (1.0 s; those count as a resting
-hand, not a click) - raise it with `--right-pinch-timeout 2.0` if you click
-slowly; 5 opened while the hand was classified as a fist and the old release
-test threw the click away (now only the *start* of a pinch is fist-tested;
-`--right-release-fist-guard` restores the old rule); 2 were scroll mode or a
-left-to-right handoff. Whether a given miss was intent is not something the
-trace can prove, which is why the timeout default is unchanged.
-
-## Safety: refused releases and stalled frames
-
-* A refused button release is retried every frame; while one is unresolved
-  (`release_pending`, or `buttons_held()` on the SendInput adapter) nothing
-  presses: no left click, drag or right click. The SendInput adapter also stops
-  moving the pointer until the release is accepted. The same retry applies when
-  scroll mode interrupts a drag.
-* A watchdog thread releases a held button or pinch when no frame was
-  processed for `--watchdog-seconds` (default 1.0; `--no-watchdog` turns it
-  off). After it fires, the hand must open once before anything starts. It
-  needs the stalled code to let other Python threads run; whether MediaPipe's
-  blocking call does was not established.
-* `lost_grace`, `scroll_ticks_per_sec`, `scroll_speed` and `hscroll_speed` are
-  validated: finite numbers, whole wheel units (non-zero, at most 12000).
-
-## Tuning the left click (when a pinch is missed)
-
-Press **D**, then pinch as tightly as you normally do. The overlay line
-`pinch ratio=… min=… state=… fist=…` shows the live ratio, the lowest ratio
-seen this run, whether the controller is pinching/dragging, and whether the
-hand was classified as a fist.
-
-If `min` never gets below the start threshold (0.33), raise the start slightly
-and keep the release above it:
-
-```bash
-python python/main.py --pinch-threshold 0.40 --release-threshold 0.54
+```powershell
+python python\main.py
 ```
 
-- `--pinch-threshold` (default 0.33): lower it for an easier pinch, raise it if
-  closed hands click by accident.
-- `--release-threshold` (default 0.47): must be above the start; raise it if a
-  click turns into a drag because the hand does not open far enough.
-- `--hold-threshold` (default 0.25 s): how long a pinch is held before it drags.
-- `--fist-override` (default 0 = off): set it to about 0.18 if the overlay says
-  `fist=yes` while you pinch — a pinch tighter than this then clicks even when
-  the fist classifier disagrees.
+Select a camera by index:
 
-The startup line prints the values in use, and invalid combinations are
-rejected before the camera or mouse is opened.
+```powershell
+python python\main.py --camera 1
+```
 
-## Hotkeys (work from any window)
+Use the native Windows `SendInput` mouse backend:
 
-- **Ctrl+Alt+Q** quit
-- **Ctrl+Alt+P** pause / resume (releases any held button)
-- **D** in the camera window: show / hide the diagnostics overlay
-- **Q** in the camera window, Ctrl+C in the terminal, or the pyautogui
-  fail-safe (real mouse pushed into the top-left corner) also stop it.
+```powershell
+python python\main.py --backend sendinput
+```
 
-## Diagnostics overlay
+Show all available command-line options:
 
-Press **D**: raw gesture beside the debounced one, pinch ratio, FPS,
-capture-to-mouse-event latency (p50 / p95 over the last 120 frames), the active
-cursor engine (`dll` or `python`) and the paused state. When the foreground
-window belongs to a higher-integrity process the overlay also says
-"Target window is elevated: run as Administrator", because Windows silently
-drops input sent to it.
+```powershell
+python python\main.py --help
+```
 
-## Windows notes
+The default backend is `pyautogui`. It is best-effort: it does not report whether Windows accepted or rejected an individual mouse event. The `sendinput` backend reports the number of input events accepted by Windows and maps coordinates across the virtual desktop, including monitors positioned to the left of or above the primary display. An accepted event does not guarantee that the target application acted on it; Windows security restrictions can still block input to elevated applications.
 
-- Windows blocks input into elevated (Administrator) windows unless this app is
-  also run as Administrator (UIPI). The overlay warns when that is the case.
-- Keep one monitor scale per run; the app turns on DPI awareness at start.
-- Multi-monitor: prefer `--backend sendinput`.
+## Mouse gestures
+
+Use the physical right hand for pointer control. The default hand-label mode is `swap`; the application prints the detected hand mapping at startup.
+
+| Gesture                                                       | Action                                               |
+| ------------------------------------------------------------- | ---------------------------------------------------- |
+| Index finger extended                                         | Move the pointer                                     |
+| Quick thumb–index pinch and release                           | Left-click                                           |
+| Two quick thumb–index pinches                                 | Double-click                                         |
+| Thumb–index pinch held for 0.25 seconds                       | Start dragging; open the pinch to drop               |
+| Thumb–middle pinch and release                                | Right-click                                          |
+| Index and middle fingers extended, with ring and pinky folded | Scroll vertically or horizontally by moving the hand |
+
+A left click is paired into a double-click when the second pinch occurs within 0.40 seconds and lands within 30 pixels of the first click. This pairing is controlled by the application; it does not use the Windows double-click time or distance settings.
+
+The cursor is held at the intended click position during a pinch. Right-click is sent when the thumb–middle pinch opens. A right pinch held longer than the default 1-second timeout is treated as a resting hand and does not click.
+
+The pointer controller prevents left- and right-pinch actions from starting at the same time. After tracking loss or a mode change, the hand may need to open before another pinch can begin. Short tracking gaps are tolerated, and cursor movement resumes with a brief glide instead of an immediate jump.
+
+## Left-hand shortcuts
+
+The physical left hand is used for shortcuts. Finger states are read in this order: **thumb, index, middle, ring, pinky**. In the patterns below, `1` means extended and `0` means folded.
+
+| Hand pattern | Action                                                                            |
+| ------------ | --------------------------------------------------------------------------------- |
+| `01111`      | Task View (`Win` + `Tab`)                                                         |
+| `01000`      | Minimize the foreground application window                                        |
+| `01100`      | Restore and maximize the most recently used eligible minimized application window |
+| `01110`      | File Explorer (`Win` + `E`)                                                       |
+| `11000`      | Snipping Tool (`Win` + `Shift` + `S`)                                             |
+| `00000`      | Request workstation lock (`Win` + `L`)                                            |
+
+Show an open palm (`11111`) to arm shortcut recognition. The open palm must be stable for at least 0.28 seconds and 3 frames. Each shortcut is triggered once; show the open palm again before triggering another one. Normal shortcut poses require 0.36 seconds and 4 frames, Task View requires 0.55 seconds and 6 frames, and Lock Screen requires 1 second and 8 frames.
+
+The minimize action targets the foreground application window. The maximize action restores and maximizes the most recently used eligible minimized application window; it does not maximize an arbitrary window that is already open in its normal state. The camera preview is excluded from both window operations.
+
+Task View, File Explorer, Snipping Tool, and Lock Screen are sent as keyboard chords. A `SENT` result means Windows accepted the input events; it does not confirm that the requested screen or application state changed. The minimize and maximize operations use native window calls and check the resulting window state.
+
+## Configuration
+
+The main gesture settings can be changed from the command line.
+
+| Option                   | Default              | Description                                                                                          |
+| ------------------------ | -------------------- | ---------------------------------------------------------------------------------------------------- |
+| `--camera N`             | First working camera | Use camera index `N`.                                                                                |
+| `--backend`              | `pyautogui`          | Select `pyautogui` or `sendinput`.                                                                   |
+| `--hand-labels`          | `swap`               | Select `swap` or `as-is` if MediaPipe's labels do not match the physical hands shown in the preview. |
+| `--pinch-threshold`      | `0.33`               | Thumb–index ratio required to start a left pinch.                                                    |
+| `--release-threshold`    | `0.47`               | Ratio required to release a left pinch. Must be greater than the start threshold.                    |
+| `--hold-threshold`       | `0.25` seconds       | Pinch duration required to begin dragging.                                                           |
+| `--right-pinch-timeout`  | `1.0` second         | Maximum thumb–middle hold duration that can produce a right-click.                                   |
+| `--pinch-confirm-frames` | `1`                  | Consecutive frames required to confirm a pinch.                                                      |
+| `--min-hand-score`       | `0` (disabled)       | Optional MediaPipe handedness-confidence threshold for the pointer hand.                             |
+| `--watchdog-seconds`     | `1.0` second         | Release a held mouse button if no frame is processed for this period.                                |
+| `--no-watchdog`          | Off                  | Disable the mouse-button watchdog.                                                                   |
+
+For example, to make the left pinch easier to detect while keeping a higher release threshold:
+
+```powershell
+python python\main.py --pinch-threshold 0.40 --release-threshold 0.54
+```
+
+The application validates the pinch thresholds before opening the camera. The release threshold must be greater than the pinch threshold.
+
+## Diagnostics and trace files
+
+Press **D** in the camera window to show or hide the diagnostics overlay. It displays the current gesture state, pinch information, frame rate, capture-to-input latency, cursor engine, and relevant input warnings.
+
+To record pointer recognition and mouse events:
+
+```powershell
+python python\main.py --trace trace.csv
+```
+
+To record left-hand shortcut recognition and execution details:
+
+```powershell
+python python\main.py --shortcut-trace shortcut-trace.csv
+```
+
+The pointer trace records per-frame gesture state, cursor position, mouse events, backend responses, and processing time. The shortcut trace records hand routing, finger observations, recognizer state, commands, and execution results. Use these files to inspect the frames surrounding a missed action. Trace files can contain information about hand movement and desktop input; keep them local and review them before sharing.
+
+## Keyboard controls
+
+| Key                          | Action                          |
+| ---------------------------- | ------------------------------- |
+| `D` in the camera window     | Toggle the diagnostics overlay  |
+| `Q` in the camera window     | Quit                            |
+| `Ctrl` + `Alt` + `P`         | Pause or resume pointer control |
+| `Ctrl` + `Alt` + `Q`         | Quit from another window        |
+| `Ctrl` + `C` in the terminal | Stop the application            |
+
+Pausing releases any held mouse button. The application also attempts to release held input during shutdown. With the default PyAutoGUI backend, moving the physical mouse to the top-left corner triggers PyAutoGUI's fail-safe.
+
+## Troubleshooting
+
+**The camera does not open**
+
+Close other applications that may be using the webcam, then try another camera index with `--camera N`. The program searches for a working camera when no index is supplied.
+
+**The pointer or shortcut hand is reversed**
+
+Check the hand labels shown in the camera preview and try `--hand-labels as-is`. The default is `--hand-labels swap`.
+
+**A pinch is not detected**
+
+Press **D** to inspect the diagnostics overlay. For left-click tuning, press **D** and use the pinch information to check the minimum ratio reached. Adjust `--pinch-threshold` and `--release-threshold` together; the release threshold must remain higher. Increase `--pinch-confirm-frames` only when one-frame false pinches are a problem, since each additional frame adds recognition delay.
+
+**Input does not reach an elevated application**
+
+Windows may block input sent from a non-elevated process to an application running as Administrator. Run this application with the same integrity level as the target application when elevated input is required.
+
+**The C cursor engine is not loaded**
+
+Read the startup message. If the DLL is missing, built for a different architecture, or out of date, the application uses the Python engine. Rebuild `python/cursor_engine.dll` with a 64-bit compiler if you want to use the native implementation.
 
 ## Tests
 
-`pip install -r requirements-dev.txt` then `python -m pytest tests`
+Install the development dependencies and run the test suite:
 
-The tests use fake camera / mouse / hand objects, so they run without a webcam
-or a desktop. On Windows three tests skip by design: two need `gcc` on a POSIX
-machine to build `cursor_engine.c`, and one asserts the non-Windows error path.
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest tests
+```
 
-## Manual smoke test on a real Windows PC
+## Project structure
 
-1. `python python/main.py`, confirm `Cursor engine: C library` after building
-   the DLL (or the fallback message and Python engine when it is stale).
-2. Move with the index finger; pinch quickly for one left click; pinch and hold
-   for drag; release to drop.
-3. Thumb-middle pinch: exactly one right click on release, none during a drag.
-4. Two quick pinches open a folder (double click), not two separate clicks.
-5. Index + middle scroll pose scrolls; entering it during a drag releases the
-   button.
-6. Press D: overlay shows raw/stable gesture, ratio, FPS, latency, engine.
-7. Ctrl+Alt+P pauses (button released), Ctrl+Alt+Q quits from another window.
-8. Focus an elevated window: overlay shows the elevation warning.
-9. With `--trace`, do 20 right clicks and 20 left clicks: no right click may
-   directly follow a left click, and `results` should never say `REFUSED`.
+```text
+.
+├── models/
+│   └── hand_landmarker.task
+├── python/
+│   ├── main.py
+│   ├── camera.py
+│   ├── hand_tracker.py
+│   ├── gesture_recognizer.py
+│   ├── pointer_controller.py
+│   ├── cursor_filter.py
+│   ├── cursor_engine.c
+│   ├── win_input.py
+│   ├── shortcut_finger_detector.py
+│   ├── shortcut_recognizer.py
+│   ├── shortcut_controller.py
+│   ├── window_cycler.py
+│   ├── diagnostics.py
+│   ├── trace_log.py
+│   ├── shortcut_trace.py
+│   └── watchdog.py
+├── tests/
+├── requirements.txt
+└── requirements-dev.txt
+```
+
+## How it works
+
+```text
+Webcam
+  └─ OpenCV camera capture
+       └─ MediaPipe Hand Landmarker (up to two hands, 21 landmarks each)
+            ├─ Right hand -> gesture recognizer -> pointer controller
+            │                                └─ C or Python cursor filter
+            │                                     └─ PyAutoGUI or SendInput
+            └─ Left hand  -> finger detector -> shortcut recognizer
+                                             └─ Windows shortcut controller
+```
+
+The pointer path uses the index fingertip for cursor positioning. The cursor filter smooths the mapped screen coordinates using a One Euro filter. The shortcut path independently classifies the left-hand finger pose, confirms it over time, and dispatches only the commands listed above.
+
+## Windows input notes
+
+- The application is designed for Windows and does not provide Linux or macOS input support.
+- The `pyautogui` backend cannot confirm whether Windows accepted a mouse event. Use `--backend sendinput` when input acknowledgement or multi-monitor virtual-desktop coordinates are needed.
+- Windows integrity-level restrictions can prevent input from reaching elevated applications.
+- The shortcut recognizer sends a fixed allowlist of Windows actions; it does not execute arbitrary commands or user-defined key combinations.
